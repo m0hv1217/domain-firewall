@@ -1,3 +1,4 @@
+<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
 # Domain Firewall
 
 > **以当前页面域名为基准的浏览器反向白名单防火墙。**  
@@ -123,7 +124,7 @@ Domain Firewall 反过来——它是**白名单**：
 - popup 能看到「本页播放中：临时放行 N 个域名」；设置页能看到每条记录的域名 / 到期时间 / 原因（含手动放行）。
 
 ###  跨浏览器
-Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源码支持四个浏览器；**本次发布只提供 Chrome / Edge / Opera 三个包**（Firefox 需要 Mozilla 签名，见下）。
+Chrome / Edge / Opera 使用 service worker，Firefox 使用事件页。同一套源码，按浏览器分别打包：Chrome / Edge / Opera 三个包内容相同，Firefox 使用独立的 manifest；**本次发布只提供 Chrome / Edge / Opera 三个包**（Firefox 需要 Mozilla 签名，见下）。
 
 ---
 
@@ -132,8 +133,8 @@ Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源�
 | 浏览器 | 最低版本 | 说明 |
 |---|---|---|
 | Chrome | 121+ | 主开发目标，端到端测试过 |
-| Edge | 121+ | 与 Chrome 共用同一份包，未实机测试 |
-| Opera | 100+ | 与 Chrome 共用同一份包，未实机测试 |
+| Edge | 121+ | 包内容与 Chrome 相同，未实机测试 |
+| Opera | 100+ | 包内容与 Chrome 相同，未实机测试 |
 | Firefox | 140+ | 使用事件页 + 独立 manifest，未实机测试；**本次发布不提供** |
 
 > **本次发布不包含 Firefox 版本**：Firefox 正式版只安装 Mozilla 签名的 `.xpi`（需要开发者证书），未签名包无法正常安装。Firefox 的源码与构建入口保留，办证后执行 `node scripts/build-dist.mjs --release --with-firefox` 即可产出。
@@ -150,7 +151,7 @@ Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源�
 2. 解压到固定位置（**不要移动**，浏览器会一直从这里读）；
 3. Chrome：地址栏输入 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选 `extension/` 文件夹；
 4. Edge / Opera 类似：`edge://extensions` / `opera://extensions`；
-5. Firefox：**本次发布不包含 Firefox 版本**（Firefox 需要 Mozilla 签名）；如需自行构建，见 `docs/HANDOFF.txt` 第 12.7 节。
+5. Firefox：**本次发布不包含 Firefox 版本**（正式版只安装 Mozilla 签名的 `.xpi`）；如需自行构建，见 `docs/HANDOFF.txt` 第 12.7 节。临时试用可在 `about:debugging` →「此 Firefox」→「临时载入附加组件」中选择 `manifest.json`，重启浏览器后失效。
 
 ### 方式二：从源码构建
 
@@ -196,6 +197,7 @@ domain-firewall/
 ├── scripts/               构建脚本
 ├── filters/               原始过滤列表（不提交）
 └── rules/                 静态规则集（构建产物）
+```
 
 
 **核心设计：**
@@ -239,12 +241,10 @@ domain-firewall/
 
 本项目采用 **GNU General Public License v3.0** 授权。
 
-之所以选 GPLv3，是因为本项目依赖 `@adguard/dnr-converter`（GPLv3），按 GPLv3 的传染条款，整体分发必须采用兼容许可证。
+之所以选 GPLv3，是因为本项目依赖 `@adguard/dnr-converter`（GPLv3），按 GPLv3 的传染条款，整体分发必须采用兼容许可证。分发本项目（含修改版）时，需同样以 GPLv3 提供对应源码。
 
 - 完整许可证文本见 [LICENSE](LICENSE)；
 - 上游版权声明请参见 `node_modules/@adguard/dnr-converter/LICENSE`。
-
-**本项目仅供个人学习和非商业使用。**
 
 ---
 
