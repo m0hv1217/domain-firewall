@@ -25,3 +25,10 @@ Thumbs.db
 
 # Local tooling output
 project_tree.txt
+
+# Browser acceptance run result
+tests/browser/last-run.json
+
+# Memory database (local, not recoverable if deleted)
+.dsh-meow/
+.dsh-dev/

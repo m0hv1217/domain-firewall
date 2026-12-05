@@ -1,7 +1,7 @@
 ================================================================================
  Domain Firewall 浏览器插件
  使用说明书 · 构建说明书 · 开发交接文档
- 版本 2.5      （manifest.json 的 version = "2.5"，package.json 的 version = "2.5.0"）
+ 版本 2.7      （manifest.json 的 version = "2.7"，package.json 的 version = "2.7.0"）
 ================================================================================
 
 【如何阅读本文档】
@@ -15,11 +15,11 @@
 
   只想马上用起来的话，先看下面的"三分钟上手"。
 
-【三分钟上手（已经有源码，想构建出 Chrome / Edge / Opera / Firefox 四个浏览器的安装包）】
+【三分钟上手（已经有源码，想构建出可发布的安装包；默认 Chrome / Edge / Opera，Firefox 需 --with-firefox）】
 
     1) 安装依赖                 npm install
     2) 下载过滤列表（只需一次） 见第 10 节，把两个 .txt 放进 filters/ 目录
-    3) 一条命令构建并分包       npm run release
+    3) 一条命令构建并分包       npm run release（默认三浏览器；Firefox 加 --with-firefox）
     4) 拿成品                   release/packages/   每个浏览器一个整包：解压后有扩展文件夹和安装说明，
                                                     直接发给用户即可，用户什么都不用另外安装
                                 release/store/      上传各商店 / 提交 Firefox 签名用的纯扩展包
@@ -145,7 +145,7 @@
 --------------------------------------------------------------------------------
 
   前提：你手里已经有构建好的成品（第二部分教你怎么构建）。成品有两种形态：
-      release/packages/domain-firewall-2.5-<浏览器>-package.zip
+      release/packages/domain-firewall-2.7-<浏览器>-package.zip
                                         整包：解压后有 extension/（扩展本体）和 INSTALL.txt（该浏览器的
                                         安装说明）。<浏览器> = chrome / edge / opera / firefox
       dist/chrome/  dist/edge/  dist/opera/  dist/firefox/
@@ -428,6 +428,42 @@
       所以到期后最多延迟约 5 分钟才会真正释放；
     - TTL 只作用于网络拦截，元素隐藏不受影响。
 
+【5.9  安全策略：总开关 + 四档严格度（2.7）】
+
+  位置：设置页第一张卡"安全策略"。
+  两个正交控件：
+    - 总开关"启用安全策略"（storage.local.securityEnabled）：
+        关闭 = 回到只认白名单：不再自动放行媒体、也不提供手动放行；2 秒内收回全部已有媒体放行。
+    - 严格度（storage.local.securityLevel）：宽松 / 标准（默认）/ 严格 / 封闭。
+  四档的放行类型、每标签页域名上限、停播后保留时长、暂停是否即收回全部由同一张策略表驱动：
+    宽松  autoGrant=true  8 个域名 / 10 分钟 / media+xhr+other / 暂停只续期
+    标准  autoGrant=true  5 个域名 /  5 分钟 / media+xhr（限媒体扩展名）/ 暂停只续期
+    严格  autoGrant=true  2 个域名 /  2 分钟 / 仅 media / 暂停即收回
+    封闭  autoGrant=false 不自动放行；只保留"手动放行单域名 1 分钟单次"/ 暂停即收回
+  说明：
+    - 换档是"同一通道"：更新内存策略 → 收回全部旧放行 → 写审计；收回失败时把设置回滚到上一档，
+      并在审计里记 security_rollback（不会出现"档位变了、规则还是旧的"）。
+    - 严格档位的 resourceTypes 只有 media，所以 .m3u8 这类必须走 XHR 的 HLS 在严格档位下不可用；
+      直接由 <video>/<audio> 发起的媒体文件请求（resourceType=media）仍会按 direct_media 放行。
+    - 封闭档位 / 达到上限时，后台把被拦域名记到 storage.session.mediaOffers；popup 显示
+      "被拦的媒体域名"，点"临时放行 1 分钟"后只放行该 host、单标签页、单次、不续期，暂停/关页即收。
+    - 2.7 起 mediaGrantTtlMs 不再由设置页编辑（改由档位决定）；该键只保留为 QA/调试覆盖。
+      首次 2.7 启动会删除 2.6 遗留的自定义值，并收回旧规则（类型/时长与新档位不一致）。
+
+【5.10  审计报告（2.7）】
+
+  位置：设置页"审计报告"卡。
+  事件落 storage.local.auditEvents，环形最多 500 条，四类：
+    policy       策略变更：模式、白名单、安全档位/总开关、流媒体开关、TTL、规则集、预算、隐私开关；
+    grant        放行与收回：媒体放行、直接媒体、手动放行、撤销、到期、失败/达上限、手动入口；
+    boundary     信任边界：非法消息/端口消息、存储形状修复；
+    maintenance  自动对账：启动/按需 reconcile、孤儿清理、导入/迁移、回滚失败等。
+  每条记录：时间、类别、动作、结果、站点（发起页 host）、目标 host、原因、小体积 detail、规则 ID、
+  以及当时的 { enabled, level } 策略快照。不落完整 URL / 请求头 / 请求体。
+  设置页可按类别筛选；"导出 HTML 报告"生成自带 <style>、无外部资源的单文件 HTML，包含：
+    基本信息 / 四类计数 / 四档策略表 / 事件表 / 数据摘要。不需要任何新权限。
+  清空：设置页"清空"会调后台 audit-clear，先清空再记一条 audit_cleared。
+
 --------------------------------------------------------------------------------
  6. 常见问题与排错
 --------------------------------------------------------------------------------
@@ -494,10 +530,12 @@
   - 插件不向任何服务器发送数据，没有遥测、没有统计、没有账号。
     （manifest 里 Firefox 版声明 data_collection_permissions = none。）
   - 所有数据只存在你浏览器本地的扩展存储里：模式、白名单、日志、拾取记录、预算设置、
-    自定义规则与批次记录。
+    自定义规则与批次记录、安全策略设置、审计事件。
   - 记录模式下日志会包含你访问过的网址和请求信息，已按 5.6 做了脱敏，但仍属敏感数据；
     导出的 JSON 文件由你自己保管。
-  - 清除方式：设置页"清空"（日志）、逐条删除记录，或第 6 节 Q11 的整体清除，
+  - 审计事件（2.7）只记录主机名、决策原因和规则 ID，不落完整 URL / 请求头 / 请求体；
+    导出的 HTML 报告由你自己保管。
+  - 清除方式：设置页"清空"（日志 / 审计）、逐条删除记录，或第 6 节 Q11 的整体清除，
     或直接卸载扩展。
 
 
@@ -700,31 +738,36 @@
 --------------------------------------------------------------------------------
 
   "预构建"就是把源码和构建产物整理成"拿去就能装"的成品：全部是纯静态文件，最终用户不需要
-  安装 Node.js、npm 或任何其他软件。Chrome、Edge、Opera、Firefox 四个浏览器各出一个成品。
+  安装 Node.js、npm 或任何其他软件。默认给 Chrome、Edge、Opera 各出一个成品；Firefox 的构建入口保留，
+  但 --release 默认不包含 Firefox（未签名的 .xpi 无法在正式版安装），需要时加 --with-firefox。
 
   【12.1  命令】
-      npm run release           【推荐】npm run build + 四个浏览器的 dist + 发布包 release/
+      npm run release           【推荐】npm run build + 默认三浏览器的 dist + 发布包 release/
       npm run package           npm run build + npm run dist（只生成 dist/，不生成 release/）
-      npm run dist              四个浏览器都构建：目录 + 商店上传用 zip
+      npm run dist              四个浏览器都构建：目录 + 商店上传用 zip（与 release 语义不同）
       npm run dist:chrome       只构建 Chrome（同理 dist:edge、dist:opera、dist:firefox）
       npm run dist:chromium     = chrome + edge + opera
     直接调用脚本还可以加选项：
       node scripts/build-dist.mjs --target chrome,edge       逗号分隔，选择要构建的浏览器
       node scripts/build-dist.mjs --no-zip                   只要目录，不生成 zip
-      node scripts/build-dist.mjs --release                  生成 release/（必须四个浏览器一起构建）
+      node scripts/build-dist.mjs --release                  生成 release/（默认只含 chrome / edge / opera）
+      node scripts/build-dist.mjs --release --with-firefox   发布包额外包含 Firefox（需已签名 .xpi）
+      node scripts/build-dist.mjs --target firefox           只构建 Firefox（不生成 release/，单构建入口保留）
     dist 类命令不会运行 npm run build：图标、规则集和转换器要先准备好（第 11 节）。
 
   【12.2  产物】
     dist/（每个浏览器一份）
       dist/chrome/  dist/edge/  dist/opera/  dist/firefox/        解压即用的扩展目录
-      dist/domain-firewall-2.5-<浏览器>.zip                       商店上传 / 提交签名用的纯扩展包
+      dist/domain-firewall-2.7-<浏览器>.zip                       商店上传 / 提交签名用的纯扩展包
                                                                    （manifest.json 在 zip 根目录）
     release/（npm run release 生成，用来发给别人）
-      release/packages/domain-firewall-2.5-<浏览器>-package.zip   给最终用户的整包（见 12.6）
-      release/store/domain-firewall-2.5-<浏览器>.zip              商店上传包的汇总（与 dist/ 里的相同）
+      release/packages/domain-firewall-2.7-<浏览器>-package.zip   给最终用户的整包（见 12.6）
+      release/store/domain-firewall-2.7-<浏览器>.zip              商店上传包的汇总（与 dist/ 里的相同）
       release/SHA256SUMS.txt                                      以上所有 zip 的校验和
       release/RELEASE.txt                                         发布摘要：各浏览器的规则集条数、警告
     <浏览器> 取 chrome / edge / opera / firefox；版本号来自 manifest.json 的 version。
+    注意：--release 默认只产出 chrome / edge / opera 三个包；Firefox 只有加 --with-firefox 才会进入
+    release/。`--release --target firefox`（未加 --with-firefox）会被脚本硬失败，防止误发未签名包。
     zip 内的时间戳是固定值，同样的输入得到字节完全相同的压缩包（RELEASE.txt 里有生成时间，除外）。
     Chrome / Edge / Opera 三份的扩展文件逐文件相同（Chromium 内核）；分开打包是为了各商店分别
     提交、安装说明各自准确。Firefox 与它们只有 manifest.json 不同。
@@ -787,9 +830,10 @@
       - Chromium 系的 manifest 里带了 browser_specific_settings（会被忽略）。
 
   【12.6  发布包（release/）：给最终用户的整包】
-    npm run release 为每个浏览器生成一个整包 domain-firewall-<版本>-<浏览器>-package.zip，
+    npm run release 默认给 Chrome / Edge / Opera 各生成一个整包 domain-firewall-<版本>-<浏览器>-package.zip；
+    加 --with-firefox 时才会多出 Firefox 整包（同样的命名规则）。
     解压后的结构：
-        domain-firewall-2.5-chrome/
+        domain-firewall-2.7-chrome/
         ├── INSTALL.txt          该浏览器的安装说明（中文；UTF-8 带 BOM + Windows 换行，记事本直接能看）
         └── extension/           扩展本体（里面直接能看到 manifest.json）
     Firefox 的整包里另有一个 .xpi（见 12.7）。
@@ -801,12 +845,15 @@
     发布前请对整包做一次"用户视角"的验证：解压 → 按 INSTALL.txt 装一遍。
 
   【12.7  Firefox 的 .xpi 与签名】
+    本次发布不提供 Firefox 版本：Firefox 正式版只安装 Mozilla 签名的 .xpi（需要开发者证书），
+    未签名包无法正常安装。源码与构建入口保留；办证后按下面的流程用 --with-firefox 产出。
     Firefox 正式版只安装 Mozilla 签名的扩展。流程：
       1) 把 manifest.firefox.json 里的 gecko.id 改成你自己的（14.4）；
-      2) npm run release，得到 release/store/domain-firewall-<版本>-firefox.zip；
+      2) node scripts/build-dist.mjs --release --with-firefox，得到
+         release/store/domain-firewall-<版本>-firefox.zip；
       3) 在 AMO 开发者中心上传它，选"自行分发（unlisted）"，等自动签名完成，下载签名后的 .xpi；
       4) 把下载的 .xpi 放进项目的 signed/ 目录，文件名里必须含版本号（如 …-2.5.xpi）；
-      5) 再次 npm run release：Firefox 整包会改为附带这个已签名的 .xpi
+      5) 再次 node scripts/build-dist.mjs --release --with-firefox：Firefox 整包会改为附带这个已签名的 .xpi
          （domain-firewall-<版本>-firefox.xpi），INSTALL.txt 的措辞也随之改为"拖进浏览器即可安装"。
          没有找到已签名的 .xpi 时，整包里是未签名的 .xpi（…-firefox-unsigned.xpi），INSTALL.txt
          会如实说明它在正式版 Firefox 里无法安装，并给出临时载入等替代办法。
@@ -962,20 +1009,22 @@
  16. 版本发布清单
 --------------------------------------------------------------------------------
 
-   [ ] 1. 同步修改 manifest.json 的 version 和 package.json 的 version（例如都升到 2.6 / 2.6.0）
+   [ ] 1. 同步修改 manifest.json 的 version 和 package.json 的 version（例如都升到 2.7 / 2.7.0）
    [ ] 2. 在第 32 节追加变更记录
    [ ] 3. filters/*.txt 已更新（或确认沿用），记下来源与日期
    [ ] 4. npm run build 成功；按 11.4 运行检查命令，两个规则集都是 unsafe=0 regex=0
    [ ] 5. npm run release 成功，没有错误；看一遍 release/RELEASE.txt 里的警告
+          （默认只产 Chrome / Edge / Opera；本次发布不提供 Firefox 版本）
           （占位规则集警告 = 包没有广告拦截效果；gecko.id 占位值要在发布前改掉）
    [ ] 6. 在 Chrome 加载 dist/chrome，后台控制台无报错
           （无 "转换器未加载" / "WebAssembly compile error" / CSP 违规 / "Could not load icon"）
    [ ] 7. 在 Edge、Opera 各加载一遍 dist/edge、dist/opera 做冒烟测试
-   [ ] 8. 在 Firefox 加载 dist/firefox，授予"访问所有网站的数据"后做冒烟测试，
-          并特别验证第 31.3 节列出的两个"未验证项"
+   [ ] 8. （仅当本次要发布 Firefox）先办证书并准备已签名 .xpi，再用
+          node scripts/build-dist.mjs --release --with-firefox 出包；在 Firefox 加载 dist/firefox，
+          授予"访问所有网站的数据"后做冒烟测试，并特别验证第 31.3 节的两个"未验证项"
    [ ] 9. 跑一遍第 29 节的验证清单（至少：三种模式切换、白名单、拾取、记录、自定义规则导入）
    [ ] 10. getEnabledRulesets() 返回预期规则集（默认 ['easylist']）
-   [ ] 11. 提交商店；Firefox 附上源码包与构建说明（14.4）
+   [ ] 11. 提交商店；如本次发布 Firefox，附上源码包与构建说明（14.4）
    [ ] 12. 打 git tag，保存本次的 release/ 整个目录（zip + SHA256SUMS.txt + RELEASE.txt）
    [ ] 13. 把 release/packages/ 里的某个整包解压，照它的 INSTALL.txt 在对应浏览器里装一遍（用户视角验收）
 
@@ -1228,10 +1277,24 @@
       customBatches: CustomBatchRecord[]   批次元信息
       recordRequestBody: boolean           默认 RECORD_BODY_DEFAULT（true）；false 则不保存请求体
       redactUrl: boolean                   默认 true；false 则不遮 URL 查询参数的敏感值
+      streamingGateEnabled: boolean         默认 true；false = 关闭流媒体临时放行（后台立即撤销全部媒体规则）
+      securityEnabled: boolean              默认 true；总开关。false = 只认白名单，不自动/手动放行，
+                                          并立即收回全部媒体放行（2.7）
+      securityLevel: 'lenient'|'standard'|'strict'|'closed'
+                                          默认 'standard'；严格度档位（2.7，策略表见 5.9）
+      auditEvents: AuditEvent[]             默认 []，上限 AUDIT_MAX_EVENTS = 500（2.7，见 5.10）
+      dfSchemaVersion: string               '2.7'；迁移标记（2.7）
+      mediaPolicyMigrationPending: boolean  临时迁移标记：initMediaState 看到 true 会收回旧媒体规则（2.7）
+      mediaGrantTtlMs: number              仅 QA/调试覆盖：省略时由 securityLevel 的策略表决定；
+                                         2.7 首次启动会删除 2.6 遗留值，设置页不再暴露；心跳只续期自动放行
+      mediaGrants: MediaGrantRecord[]      默认 []，上限 200 条；最近放行审计（不含完整 URL / 查询参数 / topSite）
     后两个开关目前没有界面，只能通过后台控制台设置（5.6）。
 
   【22.2  chrome.storage.session】
       'batch-progress': BatchProgress | null     批次进度，浏览器重启后清空
+      'mediaSessions': { [tabId]: MediaSession } 默认 {}；随浏览器重启清空（tabId/frameId 由 sender 决定）
+      'mediaOffers': { [tabId]: MediaOffer }     默认 {}；封闭档位/达上限时留给弹窗的手动放行入口（2.7），
+                                                 10 分钟过期、上限 20 个标签页
 
   【22.3  结构定义】
 
@@ -1275,6 +1338,41 @@
       { CORE:{share,regexShare}, CUSTOM:{...}, TRANSIENT:{...}, RESERVE:{...} }
       总和须 ≤ 1；RESERVE.share 至少 5%；越界时 normalizeBudgetConfig 回退默认。
 
+    MediaSession（chrome.storage.session.mediaSessions）
+      { frames: number[], grantedHosts: string[], hintHosts: string[],
+        lastActivityAt, createdAt }
+      frames 是报告过播放的 frameId 集合；未报告播放的 frame 一律不触发放行。
+      grantedHosts 是已经放行过播放清单/直接媒体的 request host 集合，分片必须命中它。
+
+    MediaGrantRecord（chrome.storage.local.mediaGrants，审计）
+      { id: 'mg_<ts>_<rand>', host, initiatorHost,
+        reasonCode: 'playlist_blocked' | 'direct_media' | 'limit_reached' | 'failed'
+                  | 'manual_grant' | 'manual_required' | 'security_disabled' | 'policy_changed',
+        ruleId: number | null, createdAt, expiresAt,
+        state: 'active' | 'expired' | 'revoked' | 'failed',
+        holders: number[], present: boolean,
+        kind: 'auto' | 'manual', limit: number | null, policyLevel: 'lenient'|'standard'|'strict'|'closed'|null,
+        endedAt: number | null }
+      不落 topSite、不落完整 URL、不落查询参数。holders 是持有该全局 DNR 规则的 tabId；
+      最后一个 holder 释放时才删规则。present 由 sweep / getMediaGrantsView 对账 DNR 实际状态。
+      reasonCode 表达的是这个 host 为什么被放行（播放清单 / 直接媒体 / 手动）；分片复用同一条规则、
+      不产生新审计条目，因此不存在 segment_blocked。
+      每标签页的 allow host 上限随档位（宽松 8 / 标准 5 / 严格 2 / 封闭不自动）；超出时写
+      reasonCode='limit_reached'、state='failed'，不新建规则。
+      kind='manual' 的记录是“手动放行 1 分钟单次”：不续期、不跨标签页共享，暂停/关页即收。
+
+    MediaOffer（chrome.storage.session.mediaOffers，2.7）
+      { host, initiatorHost, reason: 'manual_required'|'limit_reached'|..., at }
+      只由被拦的播放清单/直接媒体写入，popup 用它渲染“临时放行 1 分钟”；后台校验 tabId+host
+      与 offer 匹配才允许手动放行，避免弹窗被改成任意域名放行器。
+
+    AuditEvent（chrome.storage.local.auditEvents，2.7）
+      { id: 'aud_<ts>_<rand>', at, category: 'policy'|'grant'|'boundary'|'maintenance',
+        action, actor: 'system'|'user', result: 'ok'|'rejected'|'failed'|'repaired'|'skipped',
+        site, host, reason, detail: object|null, ruleIds: number[],
+        policy: { enabled, level } }
+      环形上限 500；不落完整 URL / 请求头 / 请求体；设置页导出 HTML 时只读这份数据。
+
   约定：logs 中【最新记录在数组末尾】（push + splice 淘汰头部）；options.js 用
   [...logs].reverse() 实现"最新在前"。pickerRules、customRules、customBatches 同理。
 
@@ -1296,7 +1394,10 @@
     - 静态规则集（enabledRulesets）：独立于 block / record / off；由 applyRulesets() 应用，
       applyMode() 末尾也会调用一次；
     - 拾取网络拦截（TRANSIENT 池）：与模式无关，按记录的 active 与 expiresAt 生效；
-    - 自定义规则（CUSTOM 池）：同上。
+    - 自定义规则（CUSTOM 池）：同上；
+    - 安全策略（2.7，securityEnabled + securityLevel）：只影响流媒体临时放行（类型/上限/TTL/
+      暂停是否收回/是否允许手动放行），不改变 CORE 的“同站 + 白名单”判定；总开关关闭时
+      媒体自动/手动放行全部停用。
 
   【23.3  必须遵守的不变式】
     1) block 与 record 的生效机制互斥，切换时先清理再建立（applyMode 已保证）；
@@ -1472,7 +1573,7 @@
 【24.6  元素拾取】
 
     content.js（document_start，仅顶层框架，all_frames:false）：
-      1) cosmetic-get → background 返回当前 hostname 匹配的 pickerRules → 注入 <style>，
+       1) cosmetic-get -> background 按 sender 的源匹配 pickerRules（不再采信消息里的 hostname）-> 注入 <style>，
          以 display:none !important 隐藏；
       2) ping → 返回 'pong'。popup 启动拾取前先 ping，失败时提示刷新页面；
       3) start-picker → 进入拾取模式：
@@ -1593,6 +1694,69 @@
       让弹窗失焦关闭而失败）时提示用户到扩展管理页手动开启。
       拾取前 ping 失败时先判断权限：缺权限给出对应提示，否则才提示"刷新页面"。
 
+【24.11  安全策略引擎（2.7-C）】
+
+  SECURITY_POLICY_TABLE 是唯一真相源：每档 { autoGrant, maxHostsPerTab, ttlMs,
+  resourceTypes, requireMediaExtension, pauseRevokes, manualAllowed, manualTtlMs }。
+  - 内存态 securityEnabled / securityLevel / securityPolicy 由 bootstrapSecurity() 读取
+    storage 初始化；ensureSecurityConfig() 返回同一个 Promise（失败关闭）。
+  - 媒体引擎只读这张表：
+      * grantMediaHostInternal 用 securityPolicy.resourceTypes 生成 DNR 条件；
+      * handleMediaGrantBlocked 用 autoGrant / maxHostsPerTab / requireMediaExtension
+        决定放行、达上限或记手动入口；
+      * effectiveMediaTtlMs() = QA 覆盖值（mediaGrantTtlMs）或 policy.ttlMs；
+      * 暂停（phase=stop）在 pauseRevokes=true 的档位直接收回该 tab 的全部规则。
+  - 换档通道 handleSecurityStorageChange(prev, next)：
+      1) 先更新内存策略并写 policy 审计；
+      2) ensureMediaStateLoaded() 后，在 mediaGrantQueue 内 revokeAllMediaRulesInternal；
+      3) 收回失败 → 恢复上一档设置（setInternal）+ 写 security_rollback 审计；
+      4) 成功 → 写 grants_cleared 审计。
+    不要绕过它直接改 DNR；否则“档位变了、规则还是旧的”。
+  - 手动放行 handleManualGrant：要求 securityEnabled、policy.manualAllowed、tabId 合法、
+    tab.url 是 http(s)、且该 tab 存在 host 匹配的 mediaOffer；随后 revokeManualGrantsForTabInternal
+    保证单次，再以 kind='manual'、ttl=manualTtlMs 建规则。手动规则不参与心跳续期。
+
+【24.12  审计（2.7-A）】
+
+  auditEvent(ev) → 队列化 → ensureAuditReady() 读 storage.local.auditEvents 到 auditCache
+  → 追加、裁剪到 500 → scheduleAuditFlush(80ms) → setInternal({auditEvents})。
+  - setInternal 会把写入值登记到 internalWrites；storage.onChanged 里值和它一致就跳过审计，
+    避免后台自己的写入触发“用户操作”审计或校验循环。
+  - 分类与动作固定为 policy / grant / boundary / maintenance（见 5.10）；
+    auditEvent 会补 { id, at, policy:{enabled,level} }，detail 经 sanitizeAuditDetail
+    （深度 ≤3、字符串 ≤300、数组 ≤20、键名白名单），不落 URL。
+  - flushAudit() 在 onSuspend 与 audit-clear 时也会被调用；audit-clear 先清空再记一条
+    audit_cleared。
+  - options.js 的 buildAuditReportHtml() 只读 storage + security-policy / budget-snapshot /
+    media-grants-list，生成单文件 HTML；window.__dfBuildAuditHtml 暴露同一函数供真机验收。
+
+【24.13  信任边界与对账（2.7-B）】
+
+  validateMessageShape(type, msg)：
+    - 已知 type 返回 null（合法）或原因字符串（非法 → bad_message）；
+    - 未知 type 返回 'unknown_type'；
+    - 校验只看形状（类型/长度/枚举/互斥选择），不读业务含义。
+  消息入口在 async 之前先跑形状校验；reject 只写 boundary 审计，不触碰 storage/DNR。
+  端口 custom-batch 的 start 同样校验 text/atomic；未知端口消息记 port_rejected。
+
+  validateStoredStateInternal(raw)：
+    - 返回 { patch, remove, repairs }；只修形状，不猜业务；
+    - whitelist 只接受字符串并 normalize/去重；picker/custom 记录逐字段校验；
+    - mediaGrants 非法条目丢弃、active 但无 ruleId 置 revoked、按 200 条保留最新；
+    - 数值越界 clamp，非法布尔/枚举删除或回默认；
+    - 有改动时 setInternal / removeInternal 写回，并记 boundary/storage_repaired。
+
+  reconcileRulesAndState(source)：
+    - ensureMediaStateLoaded() 后取 getDynamicRules()；
+    - owned.CUSTOM = customRules 的 dnrRuleIds；owned.TRANSIENT = pickerRules 的 dnrRuleIds
+      + mediaGrants/mediaRules 的 ruleId；CORE=1；
+    - 记录侧：规则已不在的 ID 从记录摘掉（picker 标记 dnrExpired，custom 标记 stale）；
+    - 规则侧：按 inferPoolFromId 找无归属的 CUSTOM / TRANSIENT 规则并用
+      releaseIdsFromPool / releaseTransientIds 清除；
+    - 结果（含 released / repaired 计数）写 maintenance/reconcile 审计。
+    - 启动时（顶层 ensureMediaStateLoaded().then(reconcile)）与消息 reconcile-now 触发；
+      startup 且无改动时不写审计，避免每次 SW 唤醒刷屏。
+
 --------------------------------------------------------------------------------
  25. 关键函数索引
 --------------------------------------------------------------------------------
@@ -1643,6 +1807,16 @@
   getRootDomain(hostname) / PSL_INFO  [psl]  eTLD+1 / 数据来源信息
   normalizeDomain / showNotice / hasAllSitesAccess / refreshHostWarning  [pp]  见 24.10
   loadCosmetic / ensureStyle  [ct]  隐藏样式注入  —— document_start 时 head 可能不存在
+  mediaGrantQueue / grantMediaHostInternal  [bg]  媒体放行串行队列与规则写入   严禁在 dnrQueue 内调用
+  handleMediaGrantBlocked / handleMediaSessionMessage  [bg]  onErrorOccurred 预筛 / content 会话
+  sweepExpiredMediaGrants / getMediaGrantsView  [bg]  TTL 回收 / 审计对账
+  SECURITY_POLICY_TABLE / securityPolicySnapshot / securityPolicyTableView  [bg]  四档策略表（2.7）
+  ensureSecurityConfig / bootstrapSecurity / handleSecurityStorageChange  [bg]  安全策略初始化与换档回滚
+  handleManualGrant / revokeManualGrantsForTabInternal / recordMediaOffer  [bg]  手动放行 1 分钟单次
+  auditEvent / ensureAuditReady / flushAudit  [bg]  审计事件（2.7）
+  validateMessageShape / validateStoredState / reconcileRulesAndState  [bg]  信任边界与对账（2.7）
+  buildAuditReportHtml / loadSecurity / renderAudit  [options.js]  设置页策略卡 / 审计区 / HTML 导出
+  loadSecuritySummary / refreshMediaSummary  [popup.js]  弹窗策略摘要与被拦域名手动入口
   startPicker / stopPicker / highlight  [ct]  拾取模式 + 高亮
   buildSelector / extractElementUrl  [ct]  选择器与元素网址
   showPanel / showToast / describeNetError  [ct]  确认面板、结果提示
@@ -1653,14 +1827,41 @@
 
   【26.1  runtime.sendMessage（后台统一回 { ok:false, error } 表示失败）】
 
+    来源校验（2.6 起）：
+      - 所有消息先同步校验 sender.id === chrome.runtime.id；不通过返回
+        {ok:false, error:'bad_sender'}。这是纵深防御：manifest 未声明 externally_connectable，
+        网页无法伪造 sender.id，真正的主防线是按 sender 推导站点。
+      - 需要标签页上下文的 media-session / media-hints / picker-add 在缺 sender.tab 时返回
+        {ok:false, error:'no_tab'}。
+      - 未识别的 type 返回 {ok:false, error:'unknown_type'}；空消息仍保持静默。
+      - 端口 'custom-batch' 同样校验 port.sender，不通过直接 disconnect。
+
+    形状白名单（2.7）：
+      - 通过 sender.id 后、进入业务分支前，先 validateMessageShape(type,msg)。
+      - 已知 type 字段不合法 → {ok:false, error:'bad_message', reason}；无存储/规则副作用，
+        只写一条 boundary/message_rejected 审计。
+      - 未知 type 仍返回 {ok:false, error:'unknown_type'}（同样记审计）。
+      - 规则：字符串有长度上下限、数组元素类型/数量、枚举（phase、grant 目标选择器互斥）等。
+        新增消息类型必须同时更新 validateMessageShape，否则会被当成未知类型拒绝。
+
     发给 background（来自 content / popup / options）：
-      cosmetic-get {hostname}              → { rules }          匹配该站点的启用中的拾取记录
-      picker-add {hostname, selector, url} → { ok, record, netError }
+      cosmetic-get {hostname(仅兼容保留，不再采信)} -> { rules }
+                                              只按 sender 的源取规则；取不到 http(s) host 返回空集
+      picker-add {hostname(忽略), selector, url} -> { ok, record, netError }
+                                              站点归属只信 sender，不读 msg.hostname
       picker-remove {id}                   → { ok }
       picker-toggle {id, active}           → { ok }
       picker-list                          → { rules }
       budget-snapshot                      → { ok, snapshot }
+      security-policy                      → { ok, enabled, level, label, autoGrant,
+                                              maxHostsPerTab, ttlMs, effectiveTtlMs,
+                                              resourceTypes, requireMediaExtension,
+                                              pauseRevokes, manualAllowed, manualTtlMs,
+                                              levels, table, categories }
       sweep-now                            → { ok }             立即执行 TTL 清理
+      reconcile-now                        → { ok, result }     规则↔记录对账（清孤儿、修记录）
+      validate-storage                     → { ok, repaired, removed, changed }
+      audit-clear                          → { ok }             清空审计并记一条 audit_cleared
       custom-add-batch {text, atomic}      → 批量结果（旧入口；当前设置页用 port）
       custom-add {text}                    → 宽松模式的批量结果
       custom-remove {id} / custom-remove-batch {batchId}
@@ -1668,12 +1869,33 @@
       batch-progress-get                   → { ok, progress }
       batch-progress-discard               → { ok }
 
+      media-session {phase:'start'|'stop'|'ended'|'unload'|'heartbeat'}  { ok }
+          contentbg；tabId/frameId 只信 sender.tab.id / sender.frameId，禁止信消息自称。
+          pagehide 发 unload：顶层页面卸载立即撤销该 tab 的 holders（其它 tab 仍持有则保留）；
+          iframe 单独卸载只移除该 frame，没有剩余 frame 时撤销整个 tab。
+          heartbeat 只续期：不创建会话、不新增 host、不改变 holders、不写新审计条目。
+          stop：严格/封闭档位 pauseRevokes=true → 立即收回该 tab 并记 reason='pause'；
+                宽松/标准只更新 lastActivityAt。media-observer 只对真的播放过的元素发 stop。
+      media-hints {hosts: string[]}  { ok, count }
+          contentbg；只上报 hostname（上限 20）。用于让规则已存在、请求不会被拦的
+          第二个标签页把自己的 tabId 附加到已有规则上（只附加，不新建规则）。
+          2.7 起 securityEnabled=false 时返回 {ok:true,disabled:true}，不附加。
+      media-grants-list  { ok, grants, sessions, offers }
+          offers 是 storage.session.mediaOffers 的当前快照（封闭/达上限时的手动入口）。
+      media-grants-revoke {grantId} | {tabId} | {all:true}  { ok, reason? }
+      media-grants-clear  { ok }             先撤销全部活动放行，再清空审计记录与手动入口
+      manual-grant {host, tabId}              → { ok, grant?, ttlMs?, level? } / {ok:false,error}
+          必须 securityEnabled、policy.manualAllowed、tab.url 为 http(s)、且该 tab 存在
+          host 匹配的 mediaOffer；只放行单域名 1 分钟、单次，不续期。
+      media-offer-clear {tabId?}              → { ok, cleared }   忽略手动入口
+
     发给 content script（来自 background / popup，用 tabs.sendMessage）：
       ping                → 'pong'
       start-picker        进入拾取模式
       cosmetic-updated    重新拉取并覆写隐藏样式
 
-  【26.2  端口 'custom-batch'（options → background）】
+  【26.2  端口 'custom-batch'（options  background）】
+    连接时先校验 port.sender.id === chrome.runtime.id；不通过直接 port.disconnect()。
 
       options → background:  {type:'start', text, atomic, resume?}
                              {type:'cancel'}
@@ -1762,6 +1984,8 @@
   42. 'wasm-unsafe-eval' 不可省：删掉后 re2-wasm 无法编译，CUSTOM 转换全部失败。
   43. 图标必须存在：manifest.icons 引用的 icon{16,32,48,128}.png 缺任何一个，Chrome 加载失败。
   44. Edge / Opera 没有实机测试过；Firefox 仅在模拟环境验证（31.3）。
+      - 本次发布不提供 Firefox 版本：Firefox 需要 Mozilla 签名的 .xpi（需开发者证书），
+        未签名包无法正常安装；源码与 --target firefox 的单构建入口保留。
 
   【界面 / 样式】
   45. options.js 的 <details> 延迟 stringify：展开时才生成 JSON，避免一次渲染 800 行大对象。
@@ -1769,6 +1993,72 @@
   46. 分段控件用 :has() 做滑块（Chrome 105+、Firefox 121+）。
   47. prefers-reduced-motion: reduce 会全局降级动画（时长降到 0.01 ms），是无障碍特性，别绕开。
   48. content.js 的 alert()/confirm() 运行在网页上下文，可能被页面屏蔽；关键反馈走页内 toast。
+
+  【流媒体临时放行（2.6）】
+  49. SW 唤醒代价：onErrorOccurred 是顶层监听器，每个失败请求都会唤醒后台一次；同步预筛只降不除。
+  50. 到期回收最多滞后 5 分钟（SWEEP_ALARM_NAME 周期）；用户可在设置页点立即清理过期规则主动触发。
+  51. 放行 resourceTypes 由档位决定（2.7）：宽松 = media+xhr+other，标准 = media+xhr，
+      严格/封闭 = 仅 media。标准/宽松包含 xmlhttprequest 是因为 .m3u8 只能通过 XHR 取；
+      <script>/<stylesheet> 在所有档位都被拦。严格档位因此不支持 HLS，这是设计取舍。
+  52. 放行优先级固定 2：> CORE(1)、< 101。会覆盖 easylist priority 1/2 的部分 block；
+      [3,100] 区间的 465 条 block 仍会压住放行，少数站仍可能看不了。正确处置是加白名单 /
+      查命中规则，不要抬优先级去压广告规则。实测见 .dsh-dev/experiments/dnr-priority.md。
+  53. MSE 的 blob: 地址看不到真实 CDN；只能靠被拦请求 + performance 资源线索推断。
+  54. 原生 <video src="*.mp4"> 被首次拦掉后不会自己重试；2.7 起这类 media 类型请求会作为
+      direct_media 建立放行，刷新页面或播放器重试后即可成功（不会自动重试仍是浏览器行为）。
+  55. 分片（xhr/other 类型）必须建立在同 host 已放行之上；直接由 <video>/<audio> 发起的
+      resourceType=media 请求可以自己作为放行理由（direct_media）。
+  56. mediaSessions 只存 storage.session，浏览器重启后清空；启动时靠 storage.local.mediaGrants
+      + getDynamicRules() 对账清理孤儿 allow 规则。
+  57. 关闭流媒体临时放行时回调第一行短路；监听器本身仍留在顶层（否则重新打开后唤不醒 SW）。
+  58. 同优先级 allow/block 的胜负不作为设计依赖；Chrome 158 实测同优先级 allow 赢。
+  59. reasonCode 现有 playlist_blocked / direct_media / limit_reached / failed / manual_grant /
+      manual_required / security_disabled / policy_changed；分片复用同一条规则、不产生新条目
+      （正常链路里只会看到 playlist_blocked 或 direct_media；limit_reached 是达档位上限时写的）。
+  60. pagehide 发 phase:'unload'：刷新/导航会撤销该 tab 的临时持有。暂停（stop）在宽松/标准档位
+      只续期不撤销；严格/封闭档位（pauseRevokes=true）立即收回。media-observer 只对真的播放过
+      的元素发 stop，失败/被移除的 <video> 发出的 emptied 不会误触发收回。
+  61. mediaSessions 首次 play 立即写 storage.session，后续 2 秒合并；initMediaState 与 play/hints 并发时
+      按并集合并，不再 clear 内存会话。
+      **media-hints 绝不建立会话**：没有该 tab 会话时直接返回 {ok:true, ignored:true}（见 background.js 的
+      handleMediaHintsMessage）；它只在已存在、且该 frame 已上报过播放的会话上补线索。
+  61.1 只有「浏览器真实发起」的播放事件才开会话：media-observer 要求 event.isTrusted === true、
+      !paused、readyState >= 2，且 currentTime/duration/videoWidth 有实质值；页面
+      dispatchEvent(new Event('play')) 这类合成事件一律丢弃。心跳还会校验 currentTime 是否在前进，
+      避免"假装在播"无限续期。对应验收 A9.1~A9.3。
+  62. 本机 Chrome 158 的 --load-extension 不生效，真机验收必须用 CDP Extensions.loadUnpacked，
+      并以 /json/list 中出现本扩展自己的 id（不是 Chrome 自带扩展）作为冒烟断言。
+  63. 停播后保留时长由档位策略表决定（宽松 10 / 标准 5 / 严格 2 分钟；手动放行 1 分钟且不续期）。
+      mediaGrantTtlMs 现在只作为 QA/调试覆盖，设置页不再暴露；播放中 media-observer 每 60 秒发
+      heartbeat（TTL 更短时按 TTL/2 缩短）续期 lastActivityAt 和该 tab holders 的 expiresAt。
+      heartbeat 不创建会话、不新增 host、不改变 holders、不产生新审计条目，也不续期手动放行。
+      播放中会一直续期、**不设总时长上限**（长视频/长音频不能中途断流）；
+      只有停播 / ended / unload(刷新) / 关闭标签页才开始计时。终态记录写 endedAt。
+  64. 每标签页 allow host 上限随档位：宽松 8 / 标准 5 / 严格 2；封闭档位不自动放行。
+      超出的媒体域名写 reasonCode='limit_reached'（state='failed'），需要用户手动加白名单或
+      在弹窗里手动放行；设置页按记录里的 limit 显示“已放行 N 个域名（上限）”。
+  65. 长视频/直播的 TTL 回归用例 A4.6 把 mediaGrantTtlMs 调到 10 秒，持续播放超过 20 秒并中途
+      触发 sweep-now；heartbeat 周期会按 TTL/2=5 秒缩短。A4.4（停播后到期回收）仍必须通过。
+
+【安全策略 / 审计 / 信任边界（2.7）】
+  66. 严格档位不支持 HLS：resourceTypes 只有 media，.m3u8 走 XHR 会被拦；直接 <video src=mp4>
+      可以放行（direct_media）。要 HLS 请用标准/宽松档位。
+  67. 换档、关总开关、改流媒体开关都会收回全部媒体放行（可能打断正在播的视频）；这是策略变更的
+      一致性要求，不是 bug。收回失败会回滚设置并写 security_rollback 审计。
+  68. 手动放行只允许后台真的记录过的 host（mediaOffers），且只对发起它的 tab、单次 1 分钟；
+      弹窗不能用来放行任意域名。offer 存 storage.session，浏览器重启后清空。
+  69. 审计是环形 500 条，超出丢最旧；写入按 80ms 合并，SW 在 flush 前被杀最多丢这一批（通常 ≤ 数条）。
+      auditEvents 只在设置页/审计消息读，不参与拦截判定。
+  70. 导出的 HTML 报告是“本机当前数据的快照”，不含完整 URL/头/体；打开导出的 HTML 不需要扩展
+      在线，也不需要联网。
+  71. validate-storage 会改写不合法的 storage（白名单去重/丢弃非域名、拾取/自定义记录逐字段修正、
+      mediaGrants 丢非法项、数值 clamp）。它只在启动、安装和显式 validate-storage 时运行，不会在
+      每次 storage 变化时改用户数据。
+  72. reconcile-now 会删除“动态规则里存在、但 storage 没有任何记录引用”的 CUSTOM/TRANSIENT 规则；
+      如果手工用 CDP 注入规则做实验，记得在实验后自己删，或先 resetAll（验收装置会做后者）。
+  73. 消息形状白名单是失败关闭：新增消息类型/字段时必须同步更新 validateMessageShape 与
+      docs/HANDOFF.txt 26，否则会被 bad_message / unknown_type 拒绝（这是有意的）。
+
 
 --------------------------------------------------------------------------------
  28. 常见扩展任务 → 改动指引
@@ -1996,9 +2286,10 @@
         getDynamicRules、缺依赖时的明确报错、Firefox manifest 静态检查。
 
   【31.2  构建与打包验证】
-   - scripts/build-dist.mjs（四个浏览器 + --release）：
-       全部构建成功；Chrome / Edge / Opera 三份逐文件相同，与 Firefox 只差 manifest.json；
-       错误路径：未知目标、--release 与 --target 混用、缺图标、规则集含 redirect / 正则、
+    - scripts/build-dist.mjs（四浏览器单构建 + --release 默认三浏览器）：
+        全部构建成功；Chrome / Edge / Opera 三份逐文件相同，与 Firefox 只差 manifest.json；
+        --release 默认只产三个包；--with-firefox 才产出第四个；
+        错误路径：未知目标、--release 显式指定 firefox 却未加 --with-firefox、缺图标、规则集含 redirect / 正则、
        引用了 package.json 之类不该发布的文件，均失败并给出明确信息；
        警告路径：占位规则集、manifest 与 package.json 版本不一致；
        扩展点：manifest.edge.json 补丁只影响 edge；signed/ 里的已签名 .xpi 被 Firefox 整包采用，
@@ -2025,9 +2316,75 @@
      - npx web-ext lint 没有运行过，提交 Firefox 商店前请先跑一遍；
      - domainType: 'thirdParty' 对 github.io 这类私有后缀的判断依赖浏览器实现，未逐一实测。
 
+  【31.4  2.6 流媒体临时放行真机验收（2026-12-04）】
+
+     - 构建：node scripts/build-dist.mjs --target chrome / --target firefox 均退出码 0。
+     - 真机：node tests/browser/run.mjs --extension dist/chrome --repeat=5
+       A1-A9 + F2-2（8 域名上限）+ F4.1~F4.3（消息来源校验）+ F4.repeat 连跑5次
+       共 49/49 全过（--repeat=3 为 47/47），退出码 0；结果在
+       tests/browser/last-run.json（每条 F4.repeat.N 一条记录）。
+     - F4 的「无 sender.tab」用真正的扩展 action popup 验证（Chrome 158 不允许
+       service worker 用 runtime.sendMessage 给同一个 SW 回投，会报接收端不存在）。
+     - 加载方式：Chrome 158 的 --load-extension 不生效；测试装置用 CDP
+       Extensions.loadUnpacked 加载 dist/chrome，冒烟断言要求 /json/list 里出现
+       本扩展自己的 chrome-extension://<id>/background.js。Hangouts / Gemini in Chrome /
+       Google Network Speech 等 Chrome 自带扩展不算。
+        - 第 1 轮修复：F-1 文档纠错、F-2 移除 segment_blocked 死档、F-3 pagehide 改为 unload 真正收回、
+          F-4 会话首写立即落盘 + init 并集合并 + hints 兜底 + --repeat 连跑、F-5 清理旧 2.5 残留。
+        - 第 2 轮修复：F2-1 播放 heartbeat（默认 60 秒，短 TTL 按 TTL/2）续期、F2-2 新增 limit_reached + 8 域名上限文案/文档、F2-3 清理 dist 下 2.5 商店包。
+
+  【31.5  2.7 安全策略 / 审计 / 信任边界真机验收（2026-12-05）】
+
+     - 构建：node scripts/build-dist.mjs --target chrome 退出码 0。
+     - 全量：node tests/browser/run.mjs --extension dist/chrome --repeat=5
+       现有 49 条回归 + 新增 13 条 S1-S6，共 62/62 全过，退出码 0。
+     - S1.table：四档策略表与设计定稿逐字段一致（上限 / TTL / resourceTypes / autoGrant）。
+     - S1.lenient/standard/strict：用 <video> 直接请求媒体文件（resourceType=media）逐个 host
+       触发放行，active host 数分别为 8/5/2，allow 规则 resourceTypes 分别为
+       media+xhr+other / media+xhr / media，grant TTL 与策略表一致，第 N+1 个 host 记
+       limit_reached。
+     - S1.closed：所有 host 均被拦、无 active 自动放行、mediaOffers 出现 manual_required；
+       从控制页发 manual-grant 后出现 kind='manual'、resourceTypes=['media']、TTL≈60 秒的规则。
+     - S2：总开关 false 后 2 秒内 allow 规则清空、active 审计全非 active、重载页面后
+       .m3u8 仍被拦、没有新自动放行、没有 mediaOffers；审计出现 security_config to.enabled=false。
+     - S3：严格档位播放中执行 audio.pause()，10 秒内规则消失、审计 revoked、reason='pause'。
+     - S4：触发 policy / grant / boundary / maintenance 四类事件，设置页审计区渲染成功；
+       window.__dfBuildAuditHtml() 生成 >3000 字符、含策略表/事件表/四类标签、无 <script> 的
+       单文件 HTML，并写入 .dsh-dev/qa/audit-report-2.7.html；断言事件 JSON 不含 http(s) URL。
+     - S5：6 种非法消息均返回 bad_message 且存储/规则快照不变；手工注入 2 条孤儿 TRANSIENT
+       规则后 reconcile-now 删除并在审计记 releasedTransient=2；写入坏 whitelist/pickerRules/
+       customRules/securityLevel/mediaGrantTtlMs 后 validate-storage 修回安全形状并记
+       boundary/storage_repaired。
+     - S6：每个档位跑 tiercheck（清单 / 分片 / <script> / XHR / 直接媒体 / 关页收回）：
+       宽松/标准全部按策略放行；严格清单/分片/XHR 被拦、直接媒体仍放行；封闭全部被拦。
+     - 环境备注：受限沙箱直接 spawn Chrome 会立刻被系统掐掉（退出码 0xffff0001），
+       真机验收必须在放开权限的会话里跑；验收装置的 Chrome 部署/清理逻辑未变。
+
 --------------------------------------------------------------------------------
  32. 变更记录
 --------------------------------------------------------------------------------
+
+  【2.7】安全策略（总开关 + 四档严格度）、可导出审计报告、信任边界
+    - 安全策略：securityEnabled（总开关）+ securityLevel（lenient/standard/strict/closed）；
+      SECURITY_POLICY_TABLE 驱动媒体放行的 resourceTypes / maxHostsPerTab / ttlMs /
+      pauseRevokes / manualTtlMs；换档 = 收规则 + 审计 + 失败回滚；
+    - 媒体放行：直接 media 类型请求可作为 direct_media 放行理由；暂停在严格/封闭即收回；
+      封闭档位改为手动入口（mediaOffers + popup 1 分钟单次手动放行）；
+    - 审计：storage.local.auditEvents 环形 500 条，四类 policy/grant/boundary/maintenance；
+      options 审计区 + 单文件 HTML 导出（无外链、无新权限、不落 URL）；
+    - 信任边界：消息形状白名单（bad_message / unknown_type）、存储形状校验修复、
+      启动/按需规则↔记录对账（清孤儿、修记录、记账）；
+    - 迁移：dfSchemaVersion=2.7，删除旧 mediaGrantTtlMs，收回 2.6 遗留媒体规则；
+    - 验收：tests/browser 新增 S1-S6（13 条），全量 62/62；
+    - 本次发布仍不提供 Firefox 版本（需 Mozilla 签名，见 12.7）。
+
+  【2.6】流媒体临时放行（Streaming Gate MVP）
+    - 新增 media-observer.js（all_frames）与顶层 onErrorOccurred / tabs.onRemoved 唤醒源；
+    - 两级门槛：只有报告过播放的 tab+frame 才建立会话；清单先放行，分片必须命中同 host 已放行清单；
+    - DNR allow priority 2，initiatorDomains 取实际发起 frame host，requestDomains 取请求 host；
+    - 跨标签页 holders 引用计数；关闭标签页 / ended / TTL / 手动撤销 / 开关关闭五条清场路径；
+    - 审计 mediaGrants（不落完整 URL）与启动孤儿对账；popup 摘要 + options 明细；
+    - Chrome 158 真机验收装置 tests/browser/run.mjs，A1A8 全过；优先级实验见 .dsh-dev/experiments/dnr-priority.md。
 
   【2.5】跨浏览器、规则模型重构、隐私与可靠性
     拦截规则

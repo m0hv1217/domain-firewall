@@ -1,0 +1,2113 @@
+// Domain Firewall 2.7  真机验收装置
+// 用法：
+//   node tests/browser/run.mjs --extension dist/chrome
+//   node tests/browser/run.mjs --extension dist/chrome --repeat=5
+//   node tests/browser/run.mjs --extension dist/chrome --phase=priority
+//
+// 只使用本机 Chrome + 本地 HTTP 服务；Chrome 使用 .dsh-dev 下的临时 profile，跑完删除。
+// 不接触用户日常浏览器 profile。所有网络判定以 CDP Network.* 事件为准。
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startServer, PORT } from './server.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '../..');
+const CHROME = process.env.DF_CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+
+const argv = process.argv.slice(2);
+function argVal(name, def) {
+  const eq = argv.find((a) => a.startsWith(name + '='));
+  if (eq) return eq.slice(name.length + 1);
+  const i = argv.indexOf(name);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
+}
+const EXT = path.resolve(ROOT, argVal('--extension', 'dist/chrome'));
+const PHASE = argVal('--phase', 'all');
+const REPEAT = Math.max(1, Math.min(20, Number(argVal('--repeat', '1')) || 1));
+
+const results = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(...args) { console.log(...args); }
+
+function record(id, name, ok, details, error) {
+  const item = { id, name, ok: !!ok, details, error: error ? String(error) : null };
+  results.push(item);
+  log(`${ok ? 'PASS' : 'FAIL'}  ${id}  ${name}`);
+  if (!ok && details !== undefined) {
+    try { log('      ' + JSON.stringify(details).slice(0, 1800)); } catch { /* ignore */ }
+  }
+  return !!ok;
+}
+
+async function waitUntil(fn, timeoutMs = 10000, intervalMs = 200) {
+  const start = Date.now();
+  let last = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const v = await fn();
+      if (v) return v;
+      last = v;
+    } catch (e) {
+      last = e;
+    }
+    await sleep(intervalMs);
+  }
+  return false;
+}
+
+async function fetchJson(url, timeoutMs = 2000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { signal: ac.signal });
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+class CDP {
+  constructor(wsUrl, label) {
+    this.wsUrl = wsUrl;
+    this.label = label || wsUrl;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.listeners = new Set();
+    this.contexts = [];
+    this.ws = new WebSocket(wsUrl);
+    this.ws.addEventListener('message', (ev) => this.handleMessage(ev));
+    this.ws.addEventListener('close', () => {
+      for (const { reject, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error('CDP closed: ' + this.label));
+      }
+      this.pending.clear();
+    });
+  }
+
+  static async connect(wsUrl, label) {
+    const cdp = new CDP(wsUrl, label);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('CDP open timeout: ' + label)), 10000);
+      cdp.ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+      cdp.ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('CDP open error: ' + label)); }, { once: true });
+    });
+    return cdp;
+  }
+
+  handleMessage(ev) {
+    let msg;
+    try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); }
+    catch { return; }
+    if (msg.method === 'Runtime.executionContextCreated' && msg.params && msg.params.context) {
+      this.contexts.push(msg.params.context);
+    } else if (msg.method === 'Runtime.executionContextDestroyed' && msg.params) {
+      this.contexts = this.contexts.filter((c) => c.id !== msg.params.executionContextId);
+    } else if (msg.method === 'Runtime.executionContextsCleared') {
+      this.contexts = [];
+    }
+    if (msg.id) {
+      const p = this.pending.get(msg.id);
+      if (!p) return;
+      this.pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else p.resolve(msg.result);
+      return;
+    }
+    for (const fn of this.listeners) {
+      try { fn(msg); } catch { /* ignore */ }
+    }
+  }
+
+  on(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  send(method, params = {}, timeoutMs = 20000, sessionId = undefined) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('CDP timeout: ' + method));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      const payload = { id, method, params };
+      if (sessionId) payload.sessionId = sessionId;
+      try { this.ws.send(JSON.stringify(payload)); }
+      catch (e) { this.pending.delete(id); clearTimeout(timer); reject(e); }
+    });
+  }
+
+  async eval(expression, timeoutMs = 20000, contextId = undefined) {
+    const params = {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    };
+    if (contextId !== undefined) params.contextId = contextId;
+    const r = await this.send('Runtime.evaluate', params, timeoutMs);
+    if (r && r.exceptionDetails) {
+      const desc = r.exceptionDetails.exception && r.exceptionDetails.exception.description;
+      throw new Error('eval exception: ' + (desc || r.exceptionDetails.text || 'unknown'));
+    }
+    return r && r.result ? r.result.value : undefined;
+  }
+
+  close() {
+    try { this.ws.close(); } catch { /* ignore */ }
+  }
+}
+
+async function waitForTarget(port, predicate, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const list = await fetchJson(`http://127.0.0.1:${port}/json/list`);
+      const hit = (list || []).find(predicate);
+      if (hit) return hit;
+    } catch { /* not ready */ }
+    await sleep(200);
+  }
+  return null;
+}
+
+async function connectBrowser(port) {
+  const v = await fetchJson(`http://127.0.0.1:${port}/json/version`);
+  if (!v || !v.webSocketDebuggerUrl) throw new Error('no browser webSocketDebuggerUrl');
+  return CDP.connect(v.webSocketDebuggerUrl, 'browser');
+}
+
+async function launchChrome() {
+  // 外部浏览器模式：某些受限会话（例如低完整性沙箱）里本进程无法直接 spawn Chromium，
+  // 可以由上层用 Frida / 手工先启动 Chrome 并暴露 CDP 端口，再设 DF_CDP_PORT 复用。
+  const externalPort = Number(process.env.DF_CDP_PORT || 0);
+  if (Number.isInteger(externalPort) && externalPort > 0) {
+    const v = await fetchJson(`http://127.0.0.1:${externalPort}/json/version`);
+    if (!v || !v.webSocketDebuggerUrl) throw new Error('external CDP browser not available on port ' + externalPort);
+    return { child: null, profileDir: null, port: externalPort, external: true };
+  }
+  if (!fs.existsSync(CHROME)) throw new Error('Chrome not found: ' + CHROME);
+  if (!fs.existsSync(path.join(EXT, 'manifest.json'))) throw new Error('extension not found: ' + EXT);
+  const profileDir = fs.mkdtempSync(path.join(ROOT, '.dsh-dev', 'chrome-profile-'));
+  const args = [
+    '--user-data-dir=' + profileDir,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--no-proxy-server',
+    '--host-resolver-rules=MAP *.test 127.0.0.1',
+    '--remote-debugging-port=0',
+    '--autoplay-policy=no-user-gesture-required',
+    '--mute-audio',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
+    '--window-size=1280,1000',
+    '--window-position=40,40',
+  ];
+  const child = spawn(CHROME, args, { stdio: 'ignore', windowsHide: true });
+  const portFile = path.join(profileDir, 'DevToolsActivePort');
+  let port = null;
+  for (let i = 0; i < 200; i++) {
+    if (child.exitCode !== null) throw new Error('Chrome exited early: ' + child.exitCode);
+    if (fs.existsSync(portFile)) {
+      try {
+        const first = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0].trim();
+        if (/^\d+$/.test(first)) { port = Number(first); break; }
+      } catch { /* retry */ }
+    }
+    await sleep(100);
+  }
+  if (!port) throw new Error('DevToolsActivePort not found');
+  return { child, profileDir, port };
+}
+
+function killChrome(ctx) {
+  if (!ctx || !ctx.child) return;
+  try { spawnSync('taskkill', ['/PID', String(ctx.child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* ignore */ }
+}
+
+async function openScenarioPage(browser, port, scenario) {
+  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+  const info = await waitForTarget(port, (t) => t.id === targetId, 10000);
+  if (!info) throw new Error('target not found for scenario ' + scenario);
+  const cdp = await CDP.connect(info.webSocketDebuggerUrl, scenario);
+  const events = [];
+  cdp.on((msg) => {
+    if (msg.method && (msg.method.startsWith('Network.') || msg.method === 'Page.loadEventFired')) events.push(msg);
+  });
+  await cdp.send('Network.enable');
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Page.navigate', { url: `http://page.test:${PORT}/?scenario=${encodeURIComponent(scenario)}` });
+  await waitUntil(async () => {
+    try { return (await cdp.eval('document.readyState')) === 'complete'; } catch { return false; }
+  }, 15000);
+  return { targetId, cdp, events, scenario };
+}
+
+async function closePage(browser, page) {
+  if (!page) return;
+  try { page.cdp.close(); } catch { /* ignore */ }
+  try { await browser.send('Target.closeTarget', { targetId: page.targetId }); } catch { /* ignore */ }
+}
+
+async function waitPageDone(page, timeoutMs = 25000) {
+  const ok = await waitUntil(async () => {
+    try { return (await page.cdp.eval('window.__dfTest && window.__dfTest.done === true')) === true; }
+    catch { return false; }
+  }, timeoutMs);
+  if (ok) {
+    try { return await page.cdp.eval('window.__dfTest'); } catch { /* fallthrough */ }
+  }
+  try { return await page.cdp.eval('window.__dfTest || null'); } catch { return null; }
+}
+
+function requestIndex(events) {
+  const map = new Map();
+  for (const e of events) {
+    if (e.method === 'Network.requestWillBeSent') map.set(e.params.requestId, e.params);
+  }
+  return map;
+}
+
+function failuresByUrl(events, urlPart) {
+  const req = requestIndex(events);
+  const out = [];
+  for (const e of events) {
+    if (e.method !== 'Network.loadingFailed') continue;
+    const r = req.get(e.params.requestId);
+    if (!r) continue;
+    const url = r.request ? r.request.url : '';
+    if (!url || !url.includes(urlPart)) continue;
+    out.push({ ...e.params, url, type: r.type || null });
+  }
+  return out;
+}
+
+function responsesByUrl(events, urlPart) {
+  const req = requestIndex(events);
+  const out = [];
+  for (const e of events) {
+    if (e.method !== 'Network.responseReceived') continue;
+    const r = req.get(e.params.requestId);
+    if (!r) continue;
+    const url = r.request ? r.request.url : '';
+    if (!url || !url.includes(urlPart)) continue;
+    out.push({ ...e.params, url, type: r.type || null });
+  }
+  return out;
+}
+
+function finishedByUrl(events, urlPart) {
+  const req = requestIndex(events);
+  const out = [];
+  for (const e of events) {
+    if (e.method !== 'Network.loadingFinished') continue;
+    const r = req.get(e.params.requestId);
+    if (!r) continue;
+    const url = r.request ? r.request.url : '';
+    if (!url || !url.includes(urlPart)) continue;
+    out.push({ ...e.params, url });
+  }
+  return out;
+}
+
+async function openControlPage(browser, port, swCdp) {
+  // 直接从扩展自己的 service worker 打开 options_ui；直接 Target.createTarget 到
+  // chrome-extension:// URL 在 Chrome 158 会落到 chrome-error://，不要走那条路。
+  await swCdp.eval('chrome.runtime.openOptionsPage().then(() => true)');
+  const info = await waitForTarget(port, (t) => t.type === 'page' && /\/options\.html$/.test(t.url || ''), 10000);
+  if (!info) throw new Error('control page target not found');
+  const cdp = await CDP.connect(info.webSocketDebuggerUrl, 'control');
+  await cdp.send('Runtime.enable');
+  await waitUntil(async () => {
+    try {
+      return (await cdp.eval('document.readyState')) === 'complete' &&
+        (await cdp.eval('typeof chrome !== "undefined" && !!chrome.storage && !!chrome.declarativeNetRequest'));
+    } catch { return false; }
+  }, 15000);
+  return { targetId: info.id, cdp };
+}
+
+async function ctlEval(ctx, expr) {
+  return ctx.control.cdp.eval(expr);
+}
+
+async function ctlMessage(ctx, message) {
+  return ctlEval(ctx, `chrome.runtime.sendMessage(${JSON.stringify(message)})`);
+}
+
+// 在页面 A 的 content script 隔离世界里执行表达式。
+// 页面主世界没有 chrome.runtime；隔离世界才有，且 sender.origin 是 A 站本身。
+function findContentWorld(cdp, originPart = 'page.test') {
+  const list = (cdp.contexts || []).filter((c) => c && c.auxData && c.auxData.isDefault === false);
+  return list.find((c) => typeof c.name === 'string' && c.name.includes('Domain Firewall')) ||
+    list.find((c) => typeof c.origin === 'string' && c.origin.includes(originPart)) ||
+    null;
+}
+async function evalInContentWorld(cdp, expression, timeoutMs = 20000) {
+  const world = await waitUntil(() => findContentWorld(cdp), 8000, 200);
+  if (!world) {
+    const seen = (cdp.contexts || []).map((c) => ({
+      id: c.id, origin: c.origin, name: c.name,
+      isDefault: c.auxData && c.auxData.isDefault, type: c.auxData && c.auxData.type,
+    }));
+    throw new Error('content script isolated world not found; contexts=' + JSON.stringify(seen));
+  }
+  return cdp.eval(expression, timeoutMs, world.id);
+}
+
+// 打开真正的扩展 action popup（不是 chrome.tabs.create 出来的 popup.html 标签页）。
+// action popup 不属于任何标签页，实测 sender.tab 缺失；先用 media-hints 探测：
+// 返回 no_tab 才算拿到真正的无 sender.tab上下文。打不开或仍有 tab 时返回 ok:false，
+// 调用方退化为扩展页（chrome-extension:// 源，仍无站点归属）。
+async function openNoTabPopup(ctx) {
+  let info = null;
+  let cdp = null;
+  try {
+    const opened = await ctlEval(ctx,
+      `chrome.action.openPopup().then(() => true).catch((e) => String((e && e.message) || e))`);
+    if (opened !== true) return { ok: false, error: 'openPopup: ' + opened };
+    info = await waitForTarget(ctx.port, (t) => t.type === 'page' && /\/popup\.html$/.test(t.url || ''), 10000);
+    if (!info) return { ok: false, error: 'popup target not found' };
+    cdp = await CDP.connect(info.webSocketDebuggerUrl, 'popup-probe');
+    await cdp.send('Runtime.enable');
+    await waitUntil(async () => {
+      try { return (await cdp.eval('document.readyState')) === 'complete'; } catch { return false; }
+    }, 10000, 200);
+    const probe = await cdp.eval(
+      `chrome.runtime.sendMessage({ type: 'media-hints', hosts: ['popup-probe.test'] })`);
+    const noTab = !!(probe && probe.ok === false && probe.error === 'no_tab');
+    return {
+      ok: noTab,
+      probe,
+      info,
+      cdp,
+      error: noTab ? null : 'popup still has sender.tab: ' + JSON.stringify(probe),
+    };
+  } catch (e) {
+    return { ok: false, error: String(e), info, cdp };
+  }
+}
+
+async function closeNoTabPopup(ctx, popup) {
+  if (!popup) return;
+  try { if (popup.cdp) popup.cdp.close(); } catch { /* ignore */ }
+  try { if (popup.info) await ctx.browser.send('Target.closeTarget', { targetId: popup.info.id }); } catch { /* ignore */ }
+}
+function stableJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stableJson(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+
+async function ruleSideEffectSnapshot(ctx) {
+  const storage = await ctlEval(ctx,
+    `chrome.storage.local.get(['mode','whitelist','pickerRules','customRules','customBatches','mediaGrants','enabledRulesets'])`);
+  const dynamicRules = await getRules(ctx);
+  return { storage, dynamicRules: dynamicRules.map((r) => stableJson(r)).sort() };
+}
+
+async function getRules(ctx) {
+  return ctlEval(ctx, 'chrome.declarativeNetRequest.getDynamicRules()');
+}
+
+async function getPolicy(ctx) {
+  try {
+    return await ctlMessage(ctx, { type: 'security-policy' });
+  } catch { return null; }
+}
+
+async function waitPolicyLevel(ctx, level, timeoutMs = 8000) {
+  return waitUntil(async () => {
+    const p = await getPolicy(ctx);
+    return !!(p && p.ok && p.level === level);
+  }, timeoutMs, 200);
+}
+
+async function setSecurity(ctx, patch) {
+  await setStorage(ctx, patch);
+  if (patch.securityLevel) await waitPolicyLevel(ctx, patch.securityLevel);
+  await sleep(300);
+}
+
+async function getGrantView(ctx) {
+  try {
+    const res = await ctlMessage(ctx, { type: 'media-grants-list' });
+    return res && Array.isArray(res.grants) ? res.grants : [];
+  } catch { return []; }
+}
+
+async function getGrants(ctx) {
+  const v = await ctlEval(ctx, 'chrome.storage.local.get({ mediaGrants: [] })');
+  return Array.isArray(v.mediaGrants) ? v.mediaGrants : [];
+}
+
+async function getLogs(ctx) {
+  const v = await ctlEval(ctx, 'chrome.storage.local.get({ logs: [] })');
+  return Array.isArray(v.logs) ? v.logs : [];
+}
+
+async function setStorage(ctx, obj) {
+  await ctlEval(ctx, `chrome.storage.local.set(${JSON.stringify(obj)})`);
+}
+
+async function waitCoreRule(ctx, shouldExist = true, timeoutMs = 8000) {
+  return waitUntil(async () => {
+    const rules = await getRules(ctx);
+    const has = rules.some((r) => r.id === 1 && r.action && r.action.type === 'block');
+    return shouldExist ? has : !has;
+  }, timeoutMs, 200);
+}
+
+async function resetAll(ctx) {
+  try { await ctlMessage(ctx, { type: 'media-grants-clear' }); } catch { /* ignore */ }
+  await setStorage(ctx, {
+    mode: 'block',
+    whitelist: [],
+    advancedMode: false,
+    streamingGateEnabled: true,
+    mediaGrantTtlMs: 10 * 60 * 1000,
+    enabledRulesets: ['easylist'],
+    mediaGrants: [],
+    pickerRules: [],
+    customRules: [],
+    customBatches: [],
+    securityEnabled: true,
+    securityLevel: 'standard',
+    auditEvents: [],
+  });
+  try {
+    await ctlEval(ctx, 'chrome.storage.session.set({ mediaSessions: {}, mediaOffers: {} })');
+  } catch { /* ignore */ }
+  try {
+    const rules = await getRules(ctx);
+    const removeIds = rules
+      .filter((r) => (r.id >= 1000000 && r.id < 2000000) || (r.id >= 3000000 && r.id < 4000000))
+      .map((r) => r.id);
+    if (removeIds.length) {
+      await ctlEval(ctx, `chrome.declarativeNetRequest.updateDynamicRules(${JSON.stringify({ removeRuleIds: removeIds })})`);
+    }
+  } catch { /* ignore */ }
+  await waitCoreRule(ctx, true, 8000);
+  await sleep(700);
+}
+
+function hasBlocked(failures) {
+  return failures.some((f) => f.errorText === 'net::ERR_BLOCKED_BY_CLIENT');
+}
+
+async function confirmRuleGone(ctx, ruleId, timeoutMs = 10000) {
+  const firstGone = await waitUntil(async () => {
+    const rules = await getRules(ctx);
+    return !rules.some((r) => r.id === ruleId);
+  }, timeoutMs, 1000);
+  if (!firstGone) return false;
+  let streak = 0;
+  for (let i = 0; i < 3; i++) {
+    const rules = await getRules(ctx);
+    if (!rules.some((r) => r.id === ruleId)) streak++;
+    else return false;
+    if (i < 2) await sleep(2000);
+  }
+  return streak === 3;
+}
+
+function readStaticEasylistP2Rule() {
+  try {
+    const rules = JSON.parse(fs.readFileSync(path.join(ROOT, 'rules', 'easylist.json'), 'utf8'));
+    return rules.find((r) => r.id === 2032426558) || null;
+  } catch { return null; }
+}
+
+async function ensureEasylistEnabled(ctx) {
+  const enabled = await ctlEval(ctx, 'chrome.declarativeNetRequest.getEnabledRulesets()');
+  if (!Array.isArray(enabled) || !enabled.includes('easylist')) {
+    // 已知偶发：刚启动时浏览器可能还在建索引，updateEnabledRulesets 会抛
+    // "Internal error while parsing rules."；重试即可（不要当成产品缺陷）。
+    let lastErr = null;
+    let ok = false;
+    for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
+      try {
+        await ctlEval(ctx, `chrome.declarativeNetRequest.updateEnabledRulesets(${JSON.stringify({
+          enableRulesetIds: ['easylist'],
+          disableRulesetIds: ['adguard-base'],
+        })})`);
+        ok = true;
+      } catch (e) {
+        lastErr = e;
+        log(`[run] enableRulesets 第 ${attempt} 次失败（已知偶发，重试）：${String(e).slice(0, 120)}`);
+        await sleep(800 * attempt);
+      }
+    }
+    if (!ok) throw lastErr;
+    await waitUntil(async () => {
+      const cur = await ctlEval(ctx, 'chrome.declarativeNetRequest.getEnabledRulesets()');
+      return Array.isArray(cur) && cur.includes('easylist');
+    }, 8000, 200);
+  }
+  await sleep(300);
+}
+
+async function testA1(ctx) {
+  await resetAll(ctx);
+  const page = await openScenarioPage(ctx.browser, ctx.port, 'baseline');
+  try {
+    await waitUntil(() => hasBlocked(failuresByUrl(page.events, 'cdn.test:' + PORT + '/a.js?case=baseline')), 10000);
+    const fails = failuresByUrl(page.events, 'cdn.test:' + PORT + '/a.js?case=baseline');
+    record('A1', '拦截基线：script 请求被 ERR_BLOCKED_BY_CLIENT 拦截', hasBlocked(fails), {
+      failures: fails.map((f) => ({ errorText: f.errorText, type: f.type, url: f.url })),
+    });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(800);
+  }
+}
+
+async function testA2A3(ctx) {
+  await resetAll(ctx);
+  const page = await openScenarioPage(ctx.browser, ctx.port, 'playlist');
+  try {
+    const t = await waitPageDone(page);
+    const playlistUrl = 'cdn-a.test:' + PORT + '/media/playlist.m3u8';
+    const fails = failuresByUrl(page.events, playlistUrl);
+    const retry = t && t.results ? t.results.playlist_retry : null;
+    const segment = t && t.results ? t.results.segment : null;
+    const retryResp = responsesByUrl(page.events, playlistUrl).find((r) => r.response && r.response.status === 200);
+
+    record('A2.1', '第一条 .m3u8 请求被拦', hasBlocked(fails) && t && t.results.playlist && t.results.playlist.ok === false, {
+      failures: fails.map((f) => f.errorText), firstResult: t && t.results && t.results.playlist,
+    });
+    record('A2.2', '.m3u8 重试与 .ts 分片返回 HTTP 200 且响应体 > 0',
+      !!(retry && retry.ok && retry.status === 200 && retry.bytes > 0 && retryResp) &&
+      !!(segment && segment.ok && segment.status === 200 && segment.bytes > 0),
+      { retry, retryHttpStatus: retryResp && retryResp.response && retryResp.response.status, segment });
+
+    const rules = await getRules(ctx);
+    const allow = rules.find((r) => r.action && r.action.type === 'allow' &&
+      r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-a.test') &&
+      Array.isArray(r.condition.initiatorDomains) && r.condition.initiatorDomains.includes('page.test'));
+    record('A2.3', 'getDynamicRules() 出现 allow 规则，含 CDN host 与发起 frame host', !!allow, {
+      matched: allow || null,
+    });
+
+    await waitUntil(async () => {
+      const gs = await getGrants(ctx);
+      return gs.some((g) => g.host === 'cdn-a.test' && g.state === 'active' && g.reasonCode === 'playlist_blocked');
+    }, 6000, 200);
+    const grants = await getGrants(ctx);
+    const grant = grants.find((g) => g.host === 'cdn-a.test' && g.state === 'active' && g.reasonCode === 'playlist_blocked');
+    const activeSameHost = grants.filter((g) => g.host === 'cdn-a.test' && g.state === 'active');
+    record('A2.4', 'storage.local.mediaGrants 出现 playlist_blocked / active 条目（分片复用同一规则，不产生 segment 条目）',
+      !!grant && activeSameHost.length === 1,
+      { grant: grant || null, activeSameHost });
+
+    const reasonText = '播放器要的播放清单被拦住了，已临时放行';
+    await waitUntil(async () => {
+      try {
+        const txt = await ctx.control.cdp.eval('document.getElementById("media-grant-body").innerText');
+        return typeof txt === 'string' && txt.includes('cdn-a.test') && txt.includes(reasonText);
+      } catch { return false; }
+    }, 6000, 250);
+    let rowText = '';
+    try { rowText = await ctx.control.cdp.eval('document.getElementById("media-grant-body").innerText'); } catch { /* ignore */ }
+    record('A2.5', 'options 最近放行记录首行同时显示域名/到期时间/固定原因文案',
+      typeof rowText === 'string' && rowText.includes('cdn-a.test') && rowText.includes(reasonText) && /\d{1,2}:\d{2}/.test(rowText),
+      { rowText });
+
+    const scriptResult = t && t.results ? t.results.script_during_grant : null;
+    const scriptFails = failuresByUrl(page.events, 'cdn-a.test:' + PORT + '/a.js?case=during-grant');
+    record('A3.1', '放行生效期间 <script src> 仍然被拦',
+      !!(scriptResult && scriptResult.blocked === true) && hasBlocked(scriptFails),
+      { scriptResult, failures: scriptFails.map((f) => f.errorText) });
+
+    const xhr = t && t.results ? t.results.xhr_js : null;
+    record('A3.2', '放行生效期间 fetch(type=xmlhttprequest) 的脚本 URL 允许成功（有意放宽，写进 README）',
+      !!(xhr && xhr.ok && xhr.status === 200 && xhr.bytes > 0), { xhr });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(800);
+  }
+}
+
+async function testA4a(ctx) {
+  await resetAll(ctx);
+  let page = await openScenarioPage(ctx.browser, ctx.port, 'tabclose');
+  try {
+    let t = await waitPageDone(page);
+    let okPlaylist = !!(t && t.results && t.results.playlist_retry && t.results.playlist_retry.ok === true);
+    let gs = await getGrants(ctx);
+    let grant = gs.find((g) => g.host === 'cdn-a4.test' && g.state === 'active' && Number.isInteger(g.ruleId));
+    if (!okPlaylist || !grant) {
+      // 扩展刚加载 / content script 与媒体观察器还没就绪时，第一次 tabclose 场景可能整段被拦。
+      // 这个断言考的是关标签页后回收，不是首次放行速度；重开一次页面再判，避免假失败。
+      await closePage(ctx.browser, page);
+      await sleep(1000);
+      page = await openScenarioPage(ctx.browser, ctx.port, 'tabclose');
+      t = await waitPageDone(page);
+      okPlaylist = !!(t && t.results && t.results.playlist_retry && t.results.playlist_retry.ok === true);
+      gs = await getGrants(ctx);
+      grant = gs.find((g) => g.host === 'cdn-a4.test' && g.state === 'active' && Number.isInteger(g.ruleId));
+    }
+    if (!okPlaylist || !grant) {
+      record('A4.1', '关闭标签页后 10 秒内规则消失（连续 3 次 / 间隔 2 秒）且审计 revoked',
+        false, { reason: 'precondition', playlistOk: okPlaylist, results: t && t.results, grant: grant || null });
+      return;
+    }
+    await closePage(ctx.browser, page);
+    await sleep(800);
+    const gone = await confirmRuleGone(ctx, grant.ruleId, 10000);
+    const after = (await getGrants(ctx)).find((g) => g.id === grant.id);
+    record('A4.1', '关闭标签页后 10 秒内规则消失（连续 3 次 / 间隔 2 秒）且审计 revoked',
+      okPlaylist && !!grant && gone && !!after && after.state === 'revoked',
+      { playlistOk: okPlaylist, grant, gone, audit: after || null });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA4b(ctx) {
+  await resetAll(ctx);
+  const page = await openScenarioPage(ctx.browser, ctx.port, 'ended');
+  try {
+    const ready = await waitUntil(async () => {
+      try {
+        const r = await page.cdp.eval('window.__dfTest && window.__dfTest.results && window.__dfTest.results.playlist_retry && window.__dfTest.results.playlist_retry.ok === true');
+        return r === true;
+      } catch { return false; }
+    }, 15000);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a3.test' && g.state === 'active' && Number.isInteger(g.ruleId));
+    record('A4.2-pre', 'ended 用例取得 active 媒体规则', !!ready && !!grant, { ready, grant: grant || null });
+    if (!grant) return;
+    await page.cdp.eval('window.__dfEndedTrigger = true');
+    await waitPageDone(page, 10000);
+    const gone = await confirmRuleGone(ctx, grant.ruleId, 10000);
+    const after = (await getGrants(ctx)).find((g) => g.id === grant.id);
+    record('A4.2', '播放到末尾（ended）后 10 秒内规则消失且审计 revoked',
+      gone && !!after && after.state === 'revoked', { gone, audit: after || null });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA4c(ctx) {
+  await resetAll(ctx);
+  let p1 = null;
+  let p2 = null;
+  try {
+    p1 = await openScenarioPage(ctx.browser, ctx.port, 'twotabs');
+    p2 = await openScenarioPage(ctx.browser, ctx.port, 'twotabs');
+    const done1 = await waitPageDone(p1);
+    const done2 = await waitPageDone(p2);
+    const twoHolders = await waitUntil(async () => {
+      const gs = await getGrants(ctx);
+      const g = gs.find((x) => x.host === 'cdn-a4.test' && x.state === 'active');
+      return !!(g && Array.isArray(g.holders) && g.holders.length >= 2);
+    }, 9000, 300);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a4.test' && g.state === 'active');
+    record('A4.3-pre', '两个标签页共享同一条媒体规则（holders >= 2）', twoHolders && !!grant, {
+      done1: done1 && done1.results, done2: done2 && done2.results, grant: grant || null,
+    });
+    if (!grant) return;
+    await closePage(ctx.browser, p1);
+    p1 = null;
+    await sleep(1500);
+    const rules = await getRules(ctx);
+    const still = rules.some((r) => r.id === grant.ruleId);
+    const after = (await getGrants(ctx)).find((g) => g.id === grant.id);
+    let rowText = '';
+    try { rowText = await ctx.control.cdp.eval('document.getElementById("media-grant-body").innerText'); } catch { /* ignore */ }
+    record('A4.3', '关掉一个标签页不影响另一个：规则保留、审计 active、UI 显示仍在使用',
+      still && !!after && after.state === 'active' && Array.isArray(after.holders) && after.holders.length === 1 && rowText.includes('仍在使用'),
+      { still, audit: after || null, rowText });
+  } finally {
+    if (p1) await closePage(ctx.browser, p1);
+    if (p2) await closePage(ctx.browser, p2);
+    await sleep(500);
+  }
+}
+
+async function testA4d(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    await setStorage(ctx, { mediaGrantTtlMs: 10 * 1000 });
+    page = await openScenarioPage(ctx.browser, ctx.port, 'tabclose');
+    const t = await waitPageDone(page);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a4.test' && g.state === 'active' && Number.isInteger(g.ruleId));
+    const alarm = await ctlEval(ctx, `chrome.alarms.get('df-transient-sweep')`);
+    record('A4.4-pre', '到期用例：10 秒 TTL 已设置，sweep alarm 周期为 5 分钟',
+      !!(t && t.results.playlist_retry && t.results.playlist_retry.ok) && !!grant && alarm && alarm.periodInMinutes === 5,
+      { grant: grant || null, alarm });
+    if (!grant) return;
+    // 页面里的 audio 是 loop 的；先暂停，避免每圈 play 事件刷新 lastActivityAt。
+    await page.cdp.eval('(function(){ const a = document.getElementById("tone"); a.loop = false; a.pause(); return true; })()');
+    await sleep(14000);   // 超过 10 秒 TTL（再留出 2.8s 媒体线索补报的余量），不关闭标签页
+    await ctlMessage(ctx, { type: 'sweep-now' });
+    const gone = await confirmRuleGone(ctx, grant.ruleId, 10000);
+    const after = (await getGrants(ctx)).find((g) => g.id === grant.id);
+    record('A4.4', '空闲超过 TTL 后由 sweep 回收（独立函数），审计 expired',
+      gone && !!after && after.state === 'expired', { gone, audit: after || null, alarm });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA4e(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'tabclose');
+    const t = await waitPageDone(page);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a4.test' && g.state === 'active' && Number.isInteger(g.ruleId));
+    record('A4.5-pre', '刷新页面用例先取得 active 媒体规则',
+      !!(t && t.results.playlist_retry && t.results.playlist_retry.ok) && !!grant, { grant: grant || null });
+    if (!grant) return;
+    await page.cdp.send('Page.navigate', { url: `http://page.test:${PORT}/?scenario=custom&run=unload` });
+    await waitUntil(async () => {
+      try {
+        return (await page.cdp.eval('location.search.includes("run=unload")')) === true &&
+          (await page.cdp.eval('document.readyState')) === 'complete';
+      } catch { return false; }
+    }, 15000);
+    const gone = await confirmRuleGone(ctx, grant.ruleId, 10000);
+    const after = (await getGrants(ctx)).find((g) => g.id === grant.id);
+    record('A4.5', '刷新页面（pagehide 转 unload）后 10 秒内规则消失且审计 revoked',
+      gone && !!after && after.state === 'revoked', { gone, audit: after || null });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA4f(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    await setStorage(ctx, { mediaGrantTtlMs: 10 * 1000 });
+    page = await openScenarioPage(ctx.browser, ctx.port, 'heartbeat');
+    const grant = await waitUntil(async () => {
+      try {
+        const ok = await page.cdp.eval('window.__dfTest && window.__dfTest.results && window.__dfTest.results.playlist_retry && window.__dfTest.results.playlist_retry.ok === true');
+        if (!ok) return false;
+      } catch { return false; }
+      const gs = await getGrantView(ctx);
+      return gs.find((g) => g.host === 'cdn-a8.test' && g.state === 'active' && Number.isInteger(g.ruleId)) || false;
+    }, 20000, 250);
+    record('A4.6-pre', '心跳用例取得 active 规则，TTL=10 秒', !!grant, { grant: grant || null });
+    if (!grant) return;
+    const exp0 = grant.expiresAt;
+
+    await sleep(10000);   // 1TTL
+    await ctlMessage(ctx, { type: 'sweep-now' });
+    const rules1 = await getRules(ctx);
+    const still1 = rules1.some((r) => r.id === grant.ruleId);
+    const mid1 = (await getGrantView(ctx)).find((g) => g.id === grant.id);
+    record('A4.6-1x', '持续播放跨过 1TTL 后 sweep 不回收，expiresAt 已顺延',
+      still1 && !!mid1 && mid1.state === 'active' && mid1.expiresAt > exp0,
+      { firstExpiresAt: exp0, expiresAt: mid1 && mid1.expiresAt, still: still1 });
+
+    await sleep(10000);   // 2TTL
+    await ctlMessage(ctx, { type: 'sweep-now' });
+    const rules2 = await getRules(ctx);
+    const still2 = rules2.some((r) => r.id === grant.ruleId);
+    const mid2 = (await getGrantView(ctx)).find((g) => g.id === grant.id);
+    record('A4.6-2x', '持续播放跨过 2TTL 后再 sweep 仍不回收，expiresAt 继续顺延',
+      still2 && !!mid2 && mid2.state === 'active' && mid2.expiresAt > mid1.expiresAt,
+      { firstExpiresAt: exp0, at1x: mid1 && mid1.expiresAt, at2x: mid2 && mid2.expiresAt, still: still2 });
+
+    const t = await waitPageDone(page, 35000);
+    const beats = [];
+    for (let i = 1; i <= 5; i++) beats.push(t && t.results ? t.results['beat' + i] : null);
+    const allBeats = beats.every((r) => r && r.ok && r.status === 200 && r.bytes > 0);
+    const stillAfter = (await getRules(ctx)).some((r) => r.id === grant.ruleId);
+    const after = (await getGrantView(ctx)).find((g) => g.id === grant.id);
+    record('A4.6', '持续播放超过 2TTL：规则始终存在、5 次 .ts 首次 200、审计 active 且 expiresAt 顺延',
+      still1 && still2 && !!mid1 && mid1.state === 'active' && mid1.expiresAt > exp0 &&
+      !!mid2 && mid2.state === 'active' && mid2.expiresAt > mid1.expiresAt &&
+      allBeats && stillAfter && !!after && after.state === 'active',
+      { firstExpiresAt: exp0, at1x: mid1 && mid1.expiresAt, at2x: mid2 && mid2.expiresAt, beats, stillAfter, audit: after || null });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA5(ctx) {
+  await resetAll(ctx);
+  const page = await openScenarioPage(ctx.browser, ctx.port, 'switchoff');
+  try {
+    const t = await waitPageDone(page);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a5.test' && g.state === 'active');
+    record('A5-pre', '开关关闭前存在 active 放行', !!(t && t.results.playlist_retry && t.results.playlist_retry.ok) && !!grant, {
+      results: t && t.results, grant: grant || null,
+    });
+    await setStorage(ctx, { streamingGateEnabled: false });
+    const cleared = await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      const mediaAllow = rules.filter((r) => r.action && r.action.type === 'allow' && r.condition &&
+        Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.length);
+      const gg = await getGrants(ctx);
+      return mediaAllow.length === 0 && gg.every((g) => g.state !== 'active');
+    }, 2000, 100);
+    record('A5.1', '关闭开关后 2 秒内媒体 allow 规则清空且 active 审计全部 revoked', !!cleared, {
+      rules: (await getRules(ctx)).filter((r) => r.action && r.action.type === 'allow'),
+      grants: await getGrants(ctx),
+    });
+
+    const mark = page.events.length;
+    await page.cdp.send('Page.navigate', { url: `http://page.test:${PORT}/?scenario=switchoff&run=2` });
+    await waitUntil(async () => {
+      try {
+        return (await page.cdp.eval('location.search.includes("run=2")')) === true &&
+          (await page.cdp.eval('window.__dfTest && window.__dfTest.done === true')) === true;
+      } catch { return false; }
+    }, 20000);
+    const t2 = await page.cdp.eval('window.__dfTest || null').catch(() => null);
+    const postFails = page.events.slice(mark).filter((e) => e.method === 'Network.loadingFailed');
+    const playlistFailuresAfter = failuresByUrl(page.events.slice(mark), 'cdn-a5.test:' + PORT + '/media/playlist.m3u8');
+    record('A5.2', '重新加载页面后同一媒体请求恢复被拦',
+      !!hasBlocked(playlistFailuresAfter) && t2 && t2.results && t2.results.playlist && t2.results.playlist.ok === false &&
+      t2.results.playlist_retry && t2.results.playlist_retry.ok === false,
+      { playlistFailuresAfter: playlistFailuresAfter.map((f) => f.errorText), results: t2 && t2.results, failedEvents: postFails.length });
+    await setStorage(ctx, { streamingGateEnabled: true });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA6(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    // CORE 会拦第三方 sub_frame；先把 frame.test 加白名单，让 iframe 能加载。
+    // 这只影响 iframe 自身，不会放行 cdn-a6.test 的媒体请求。
+    await setStorage(ctx, { whitelist: ['frame.test'] });
+    await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      const core = rules.find((r) => r.id === 1);
+      return !!(core && core.condition && Array.isArray(core.condition.excludedRequestDomains) &&
+        core.condition.excludedRequestDomains.includes('frame.test'));
+    }, 6000, 200);
+    page = await openScenarioPage(ctx.browser, ctx.port, 'iframe');
+    const got = await waitUntil(async () => {
+      const gs = await getGrants(ctx);
+      return gs.find((g) => g.host === 'cdn-a6.test' && g.state === 'active');
+    }, 15000, 300);
+    const rules = await getRules(ctx);
+    const allow = rules.find((r) => r.action && r.action.type === 'allow' && r.condition &&
+      Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-a6.test'));
+    record('A6', 'iframe 内播放器同样建立会话并放行媒体 host',
+      !!got && !!allow && allow.condition.initiatorDomains.includes('frame.test'), { grant: got || null, allow: allow || null });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+
+  await resetAll(ctx);
+  page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'audio');
+    const t = await waitPageDone(page);
+    const gs = await getGrants(ctx);
+    const grant = gs.find((g) => g.host === 'cdn-a6b.test' && g.state === 'active');
+    const m4a = t && t.results ? t.results.m4a : null;
+    record('A6b', '<audio> 播放触发会话，.m4a 分片成功放行',
+      !!grant && !!(m4a && m4a.ok && m4a.status === 200 && m4a.bytes > 0), {
+      grant: grant || null, m4a, results: t && t.results,
+    });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA7a(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  let msgPage = null;
+  try {
+    await setStorage(ctx, { advancedMode: true });
+    // picker-add 的站点归属只信 sender；设置页的 origin 是 chrome-extension://，
+    // 所以必须先打开一个 page.test 页面，再从它的 content script 隔离世界发消息。
+    msgPage = await openScenarioPage(ctx.browser, ctx.port, 'custom');
+    const pickerRes = await evalInContentWorld(msgPage.cdp,
+      `chrome.runtime.sendMessage({ type: 'picker-add', selector: '#hide-me', url: 'http://cdn-a7a.test:${PORT}/media/picker-lock.m3u8' })`);
+    const pickerReady = await waitUntil(async () => {
+      const v = await ctlEval(ctx, 'chrome.storage.local.get({ pickerRules: [] })');
+      const rec = (v.pickerRules || []).find((r) => Array.isArray(r.dnrRuleIds) && r.dnrRuleIds.length > 0);
+      return rec || false;
+    }, 5000, 200);
+    await closePage(ctx.browser, msgPage);
+    msgPage = null;
+    page = await openScenarioPage(ctx.browser, ctx.port, 'picker');
+    const t = await waitPageDone(page);
+    const lockUrl = 'cdn-a7a.test:' + PORT + '/media/picker-lock.m3u8';
+    const fails = failuresByUrl(page.events, lockUrl);
+    const first = t && t.results ? t.results.picker_first : null;
+    const second = t && t.results ? t.results.picker_second : null;
+    record('A7.1', '元素拾取写的网络拦截（priority 5000）仍压过媒体放行',
+      !!(pickerRes && pickerRes.ok && pickerReady) &&
+        hasBlocked(fails) && fails.length >= 2 && first && first.ok === false && second && second.ok === false, {
+      pickerRes, pickerReady: !!pickerReady,
+      failures: fails.map((f) => f.errorText), first, second,
+    });
+  } finally {
+    if (msgPage) await closePage(ctx.browser, msgPage);
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA7b(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    await ctlEval(ctx, `chrome.declarativeNetRequest.updateDynamicRules(${JSON.stringify({
+      addRules: [{
+        id: 1900001,
+        priority: 101,
+        action: { type: 'block' },
+        condition: {
+          urlFilter: '|http://cdn-a7b.test:' + PORT + '/media/ad101.ts',
+          resourceTypes: ['xmlhttprequest'],
+        },
+      }],
+    })})`);
+    page = await openScenarioPage(ctx.browser, ctx.port, 'adpriority');
+    const t = await waitPageDone(page);
+    const playlist = t && t.results ? t.results.playlist_retry : null;
+    const ad101 = t && t.results ? t.results.ad101 : null;
+    const never = t && t.results ? t.results.never_granted : null;
+    const adFails = failuresByUrl(page.events, 'cdn-a7b.test:' + PORT + '/media/ad101.ts');
+    const neverFails = failuresByUrl(page.events, 'cdn-never.test:' + PORT + '/x.ts');
+    const gs = await getGrants(ctx);
+    record('A7.2', '广告规则集 priority >= 101 的 block 不被媒体放行覆盖',
+      !!(playlist && playlist.ok) && !!(ad101 && ad101.ok === false) && hasBlocked(adFails),
+      { playlist, ad101, failures: adFails.map((f) => f.errorText) });
+    record('A7.3', '会话激活期间，从未出现过媒体清单的第三方域 /x.ts 仍被拦且不写 mediaGrants',
+      !!(never && never.ok === false) && hasBlocked(neverFails) && !gs.some((g) => g.host === 'cdn-never.test'),
+      { never, failures: neverFails.map((f) => f.errorText), grants: gs.map((g) => ({ host: g.host, state: g.state })) });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    try {
+      await ctlEval(ctx, 'chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [1900001] })');
+    } catch { /* ignore */ }
+    await sleep(500);
+  }
+}
+
+async function testA8a(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    await setStorage(ctx, { whitelist: ['cdn-whitelist.test'] });
+    await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      const core = rules.find((r) => r.id === 1);
+      return !!(core && core.condition && Array.isArray(core.condition.excludedRequestDomains) &&
+        core.condition.excludedRequestDomains.includes('cdn-whitelist.test'));
+    }, 6000, 200);
+    page = await openScenarioPage(ctx.browser, ctx.port, 'whitelist');
+    const t = await waitPageDone(page);
+    const r = t && t.results ? t.results.whitelist : null;
+    record('A8.1', '白名单生效：第三方脚本 URL 通过 fetch 成功', !!(r && r.ok && r.status === 200 && r.bytes > 0), { result: r });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA8b(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'custom');
+    // 2.6 起 picker-add 只信 sender 的站点：必须从页面自己的 content script 隔离世界发，
+    // 不能再从设置页假装 hostname（设置页的 origin 是 chrome-extension://）。
+    const res = await evalInContentWorld(page.cdp,
+      `chrome.runtime.sendMessage({ type: 'picker-add', selector: '#hide-me', url: null })`);
+    const hidden = await waitUntil(async () => {
+      try { return (await page.cdp.eval('getComputedStyle(document.getElementById("hide-me")).display')) === 'none'; }
+      catch { return false; }
+    }, 8000, 250);
+    record('A8.2', '元素拾取隐藏生效（selector 命中后 display:none）', !!(res && res.ok) && hidden, { res, hidden });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA8c(ctx) {
+  await resetAll(ctx);
+  let page = null;
+  try {
+    await setStorage(ctx, { mode: 'record' });
+    const coreGone = await waitCoreRule(ctx, false, 8000);
+    await sleep(500);
+    page = await openScenarioPage(ctx.browser, ctx.port, 'record');
+    await waitPageDone(page);
+    await sleep(1800);
+    const logs = await getLogs(ctx);
+    const hit = logs.find((l) => l.url && l.url.includes('cdn-a.test:' + PORT + '/a.js?case=record'));
+    record('A8.3', '记录模式仍记日志（目标请求出现在 storage.local.logs）', !!coreGone && !!hit, {
+      coreGone, logCount: logs.length, hit: hit || null,
+    });
+    await setStorage(ctx, { mode: 'block' });
+    await waitCoreRule(ctx, true, 8000);
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testA8d(ctx) {
+  await resetAll(ctx);
+  try {
+    const res = await ctlMessage(ctx, { type: 'custom-add', text: '||example.com^' });
+    await sleep(800);
+    const rules = await getRules(ctx);
+    const custom = rules.find((r) => r.id >= 1000000 && r.id < 2000000 && r.action && r.action.type === 'block');
+    record('A8.4', '自定义规则批量导入仍可跑（生成 CUSTOM 动态规则）',
+      !!(res && res.ok && res.succeeded > 0) && !!custom, { result: res, customRule: custom || null });
+  } finally {
+    await resetAll(ctx);
+  }
+}
+
+async function testA8e(ctx) {
+  const chromeManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/chrome/manifest.json'), 'utf8'));
+  const ffManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'dist/firefox/manifest.json'), 'utf8'));
+  const ffCs = Array.isArray(ffManifest.content_scripts) ? ffManifest.content_scripts : [];
+  const ffHasContent = ffCs.some((c) => Array.isArray(c.js) && c.js.includes('content.js'));
+  const ffHasObserver = ffCs.some((c) => Array.isArray(c.js) && c.js.includes('media-observer.js'));
+  const ffBgScripts = ffManifest.background && Array.isArray(ffManifest.background.scripts)
+    ? ffManifest.background.scripts : [];
+  const bgIndex = (n) => ffBgScripts.indexOf(n);
+  const ffBgOrderOk = bgIndex('budget-manager.js') >= 0 &&
+    bgIndex('budget-manager.js') < bgIndex('background.js') &&
+    bgIndex('dnr-converter.bundle.js') >= 0 &&
+    bgIndex('dnr-converter.bundle.js') < bgIndex('background.js');
+  const filesExist = fs.existsSync(path.join(ROOT, 'dist/firefox/content.js')) &&
+    fs.existsSync(path.join(ROOT, 'dist/firefox/media-observer.js')) &&
+    fs.existsSync(path.join(ROOT, 'dist/chrome/media-observer.js'));
+  record('A8.5', 'Firefox 包 content_scripts 含 content.js / media-observer.js，且 background.scripts 顺序仍正确',
+    ffHasContent && ffHasObserver && ffBgOrderOk && filesExist, {
+      chromeVersion: chromeManifest.version,
+      firefoxVersion: ffManifest.version,
+      firefoxContentScripts: ffCs,
+      firefoxBackgroundScripts: ffBgScripts,
+      ffBgOrderOk,
+      filesExist,
+    });
+}
+
+async function testA8f(ctx) {
+  await resetAll(ctx);
+  let info = null;
+  let cdp = null;
+  try {
+    await ctlEval(ctx, `chrome.tabs.create({ url: chrome.runtime.getURL('popup.html'), active: true })`);
+    info = await waitForTarget(ctx.port, (t) => t.type === 'page' && /\/popup\.html$/.test(t.url || ''), 10000);
+    if (!info) throw new Error('popup target not found');
+    cdp = await CDP.connect(info.webSocketDebuggerUrl, 'popup');
+    await cdp.send('Runtime.enable');
+    await waitUntil(async () => {
+      try { return (await cdp.eval('document.readyState')) === 'complete'; } catch { return false; }
+    }, 10000);
+    await sleep(1500);
+    const summary = await cdp.eval('document.getElementById("media-summary")?.textContent || ""');
+    const status = await cdp.eval('document.getElementById("status")?.textContent || ""');
+    const hasButton = await cdp.eval('!!document.getElementById("media-revoke")');
+    record('A8.6', 'popup 摘要行渲染正常（本页播放中 / 立即撤销，无初始化失败）',
+      typeof summary === 'string' && summary.includes('本页播放中') && !status.includes('初始化失败') && hasButton === true,
+      { summary, status, hasButton });
+  } finally {
+    if (cdp) cdp.close();
+    if (info) { try { await ctx.browser.send('Target.closeTarget', { targetId: info.id }); } catch { /* ignore */ } }
+    await sleep(500);
+  }
+}
+
+// ============ F4：消息来源校验（2.6 安全基础） ============
+async function testF4MessageSource(ctx) {
+  await resetAll(ctx);
+  // Chrome 158 不允许 service worker 用 runtime.sendMessage 给同一个 SW 回投（会报
+  // "Receiving end does not exist"）。为了真实覆盖缺 sender.tab的分支，这里打开真正的
+  // 扩展 action popup（不是 chrome.tabs.create 出来的 popup.html 标签页），并用
+  // media-hints 探测 sender.tab 是否缺失：返回 no_tab 才采用它。打不开或仍有 tab 时
+  // 退化为扩展页（chrome-extension:// 源，同样没有可归属的网页站点）。
+  let noTabPopup = null;
+  let senderContext = 'extension-page';
+  let senderNote = null;
+  try {
+    const p = await openNoTabPopup(ctx);
+    if (p.ok) {
+      noTabPopup = p;
+      senderContext = 'action-popup-no-tab';
+    } else {
+      senderNote = p.error || 'popup probe failed';
+      await closeNoTabPopup(ctx, p);
+    }
+  } catch (e) {
+    senderNote = String(e);
+  }
+
+  const send = async (message) => {
+    if (noTabPopup && noTabPopup.cdp) {
+      try {
+        return await noTabPopup.cdp.eval(`chrome.runtime.sendMessage(${JSON.stringify(message)})`, 5000);
+      } catch (e) {
+        senderNote = String(e);
+        await closeNoTabPopup(ctx, noTabPopup);
+        noTabPopup = null;
+      }
+    }
+    senderContext = 'extension-page';
+    return ctlMessage(ctx, message);
+  };
+
+  try {
+    // F4.1 未知 type 必须显式拒绝，且不产生存储/规则副作用。
+    let before = await ruleSideEffectSnapshot(ctx);
+    let unknown = null;
+    let unknownErr = null;
+    try {
+      unknown = await send({ type: 'df-not-a-real-message-type' });
+    } catch (e) { unknownErr = String(e); }
+    await sleep(500);
+    let after = await ruleSideEffectSnapshot(ctx);
+    record('F4.1', '未知消息 type 返回 unknown_type，且不产生存储 / 动态规则副作用',
+      !unknownErr && !!unknown && unknown.ok === false && unknown.error === 'unknown_type' &&
+        stableJson(before) === stableJson(after),
+      { response: unknown, error: unknownErr, senderContext, senderNote, popupProbe: noTabPopup && noTabPopup.probe,
+        sideEffectsUnchanged: stableJson(before) === stableJson(after), before, after });
+
+    // F4.2 cosmetic-get 不再采信 msg.hostname。
+    // 先真实写入一条 victim.test 的拾取规则 + 一条 page.test 的规则。
+    await setStorage(ctx, {
+      pickerRules: [
+        { id: 'f4-victim', hostname: 'victim.test', selector: '.victim-ad', url: null,
+          dnrRuleIds: [], expiresAt: null, dnrExpired: false, createdAt: Date.now(), active: true },
+        { id: 'f4-self', hostname: 'page.test', selector: '#hide-me', url: null,
+          dnrRuleIds: [], expiresAt: null, dnrExpired: false, createdAt: Date.now(), active: true },
+      ],
+    });
+    before = await ruleSideEffectSnapshot(ctx);
+    let extCosmetic = null;
+    let extCosmeticErr = null;
+    try {
+      extCosmetic = await send({ type: 'cosmetic-get', hostname: 'victim.test' });
+    } catch (e) { extCosmeticErr = String(e); }
+    await sleep(300);
+    after = await ruleSideEffectSnapshot(ctx);
+    const extRules = extCosmetic && Array.isArray(extCosmetic.rules) ? extCosmetic.rules : null;
+    const extOk = !extCosmeticErr && !!extRules && extRules.length === 0;
+
+    // 加强：从 page.test 的 content script 隔离世界发同样自称 victim.test的消息，
+    // 只能拿到 page.test 自己的规则，不能拿到 victim.test 的规则。
+    let pageCheck = { available: false, ok: true };
+    let page = null;
+    try {
+      page = await openScenarioPage(ctx.browser, ctx.port, 'f4-msg-source');
+      const fromA = await evalInContentWorld(page.cdp,
+        `chrome.runtime.sendMessage({ type: 'cosmetic-get', hostname: 'victim.test' })`);
+      const aRules = fromA && Array.isArray(fromA.rules) ? fromA.rules : [];
+      pageCheck = {
+        available: true,
+        ok: aRules.some((r) => r && r.hostname === 'page.test') &&
+          !aRules.some((r) => r && r.hostname === 'victim.test'),
+        rules: aRules,
+      };
+    } catch (e) {
+      pageCheck = { available: false, ok: true, error: String(e) };
+    } finally {
+      if (page) await closePage(ctx.browser, page);
+      await sleep(300);
+    }
+    const unchanged2 = stableJson(before) === stableJson(after);
+    // 不许"页面侧检查不可用就静默通过"：pageCheck 必须真的跑过并成立。
+    record('F4.2', 'cosmetic-get 不采信 msg.hostname：无站点发送方谎称 victim.test 返回空；A 站只拿到 A 的规则',
+      extOk && unchanged2 && pageCheck.available === true && pageCheck.ok === true,
+      { extCosmetic, extCosmeticErr, senderContext, senderNote, popupProbe: noTabPopup && noTabPopup.probe,
+        extRuleCount: extRules ? extRules.length : null,
+        pageCheck, sideEffectsUnchanged: unchanged2 });
+
+    // 打开页面 A 后 Chrome 会关掉 action popup；F4.3 前重新打开，
+    // 尽量保证这一条也由真实的无 sender.tab发送方发起。
+    if (noTabPopup) {
+      await closeNoTabPopup(ctx, noTabPopup);
+      noTabPopup = null;
+    }
+    try {
+      const p = await openNoTabPopup(ctx);
+      if (p.ok) {
+        noTabPopup = p;
+        senderContext = 'action-popup-no-tab';
+        senderNote = null;
+      } else {
+        senderNote = p.error || 'popup reopen failed';
+        senderContext = 'extension-page';
+        await closeNoTabPopup(ctx, p);
+      }
+    } catch (e) {
+      senderNote = String(e);
+      senderContext = 'extension-page';
+    }
+
+    // F4.3 无 sender.tab 的发送方（action popup；退化时用扩展页）发 picker-add 并谎称
+    // hostname:evil.test 必须被拒绝，且 pickerRules 前后完全一致。
+    before = await ruleSideEffectSnapshot(ctx);
+    let pickerAdd = null;
+    let pickerAddErr = null;
+    try {
+      pickerAdd = await send({ type: 'picker-add', hostname: 'evil.test', selector: '#evil', url: null });
+    } catch (e) { pickerAddErr = String(e); }
+    await sleep(300);
+    after = await ruleSideEffectSnapshot(ctx);
+    record('F4.3', 'picker-add 来自无标签页 / 无站点归属的发送方时返回 no_tab，且 pickerRules 不变',
+      !pickerAddErr && !!pickerAdd && pickerAdd.ok === false && pickerAdd.error === 'no_tab' &&
+        stableJson(before) === stableJson(after),
+      { response: pickerAdd, error: pickerAddErr, senderContext, senderNote, popupProbe: noTabPopup && noTabPopup.probe,
+        sideEffectsUnchanged: stableJson(before) === stableJson(after), before, after });
+  } finally {
+    if (noTabPopup) await closeNoTabPopup(ctx, noTabPopup);
+  }
+}
+async function testF4Repeat(ctx) {
+  const staticRule = readStaticEasylistP2Rule();
+  const staticOk = !!(staticRule && staticRule.priority === 2 && staticRule.action && staticRule.action.type === 'block' &&
+    staticRule.condition && staticRule.condition.urlFilter === '-ad-manager/');
+  for (let i = 1; i <= REPEAT; i++) {
+    await resetAll(ctx);
+    await ensureEasylistEnabled(ctx);
+    let page = null;
+    try {
+      page = await openScenarioPage(ctx.browser, ctx.port, 'staticp2');
+      const t = await waitPageDone(page);
+      const first = t && t.results ? t.results.staticp2 : null;
+      const retry = t && t.results ? t.results.staticp2_retry : null;
+      const urlPart = 'cdnpri.test:' + PORT + '/media/-ad-manager/list.m3u8';
+      const fails = failuresByUrl(page.events, urlPart);
+      const rules = await getRules(ctx);
+      const allow = rules.find((r) => r.action && r.action.type === 'allow' &&
+        r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdnpri.test'));
+      const gs = await getGrants(ctx);
+      const grant = gs.find((g) => g.host === 'cdnpri.test' && g.state === 'active' && g.reasonCode === 'playlist_blocked');
+      record('F4.repeat.' + i,
+        '静态 EasyList p2 block vs 动态 allow p2（第 ' + i + '/' + REPEAT + ' 次）',
+        staticOk && hasBlocked(fails) && !!first && first.ok === false &&
+          !!retry && retry.ok && retry.status === 200 && retry.bytes > 0 &&
+          !!allow && allow.priority === 2 && !!grant,
+        {
+          staticRule: staticRule ? { id: staticRule.id, priority: staticRule.priority, urlFilter: staticRule.condition && staticRule.condition.urlFilter } : null,
+          failures: fails.map((f) => f.errorText),
+          first, retry, allow: allow || null, grant: grant || null,
+        });
+    } finally {
+      if (page) await closePage(ctx.browser, page);
+      await sleep(500);
+    }
+  }
+}
+
+async function testF22HostLimit(ctx) {
+  await resetAll(ctx);
+  // 默认档位是“标准”（5 个域名上限）。这条断言考的是旧版“8 域名上限”的宽松档位，
+  // 2.7 起 8 个是宽松档位的策略值，所以显式切到宽松再测，S1 另测四档与策略表一致。
+  await setSecurity(ctx, { securityLevel: 'lenient' });
+  let page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'hostlimit');
+    const t = await waitPageDone(page, 25000);
+    const results = (t && t.results) || {};
+    const firstEight = [];
+    for (let i = 1; i <= 8; i++) firstEight.push(results['limit' + i + '_retry']);
+    const firstEightOk = firstEight.every((r) => r && r.ok && r.status === 200 && r.bytes > 0);
+    const ninthBlocked = results.limit9 && results.limit9.ok === false &&
+      results.limit9_retry && results.limit9_retry.ok === false;
+    const gs = await getGrants(ctx);
+    const activeHosts = [...new Set(gs.filter((g) => g.state === 'active' && g.reasonCode === 'playlist_blocked').map((g) => g.host))];
+    const limitGrants = gs.filter((g) => g.host === 'cdn-limit9.test' && g.reasonCode === 'limit_reached');
+    const reasonText = '本标签页已放行 8 个域名（上限），这个域名没有放行';
+    await waitUntil(async () => {
+      try {
+        const txt = await ctx.control.cdp.eval('document.getElementById("media-grant-body").innerText');
+        return typeof txt === 'string' && txt.includes(reasonText);
+      } catch { return false; }
+    }, 6000, 250);
+    let rowText = '';
+    try { rowText = await ctx.control.cdp.eval('document.getElementById("media-grant-body").innerText'); } catch { /* ignore */ }
+    record('F2-2', '每标签页 8 个域名上限：前 8 个正常放行；第 9 个被拦且记录 limit_reached / 正确人话原因',
+      activeHosts.length === 8 && firstEightOk && ninthBlocked && limitGrants.length >= 1 && rowText.includes(reasonText),
+      { activeHosts, firstEightOk, ninthBlocked, limitGrants, rowText });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testPriority(ctx) {
+  await resetAll(ctx);
+  try {
+    await ctlEval(ctx, `chrome.declarativeNetRequest.updateEnabledRulesets(${JSON.stringify({
+      disableRulesetIds: ['easylist', 'adguard-base'],
+    })})`);
+    const rules = [
+      { id: 1950011, priority: 1, action: { type: 'block' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e1/x.ts', resourceTypes: ['xmlhttprequest'] } },
+      { id: 1950001, priority: 2, action: { type: 'allow' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e1/x.ts', resourceTypes: ['xmlhttprequest'] } },
+      { id: 1950012, priority: 2, action: { type: 'block' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e2/x.ts', resourceTypes: ['xmlhttprequest'] } },
+      { id: 1950002, priority: 2, action: { type: 'allow' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e2/x.ts', resourceTypes: ['xmlhttprequest'] } },
+      { id: 1950013, priority: 101, action: { type: 'block' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e3/x.ts', resourceTypes: ['xmlhttprequest'] } },
+      { id: 1950003, priority: 2, action: { type: 'allow' }, condition: { urlFilter: '|http://cdn-p.test:' + PORT + '/e3/x.ts', resourceTypes: ['xmlhttprequest'] } },
+    ];
+    await ctlEval(ctx, `chrome.declarativeNetRequest.updateDynamicRules(${JSON.stringify({ addRules: rules })})`);
+    const page = await openScenarioPage(ctx.browser, ctx.port, 'priority');
+    try {
+      const t = await waitPageDone(page);
+      const r = t && t.results ? t.results : {};
+      record('E1', 'allow p2 vs block p1：allow 生效', !!(r.e1 && r.e1.ok && r.e1.status === 200 && r.e1.bytes > 0), { e1: r.e1 });
+      record('E2', 'allow p2 vs block p2：记录同优先级实际赢家', !!r.e2, { e2: r.e2, winner: r.e2 && r.e2.ok ? 'allow' : 'block' });
+      record('E3', 'allow p2 vs block p101：block 生效', !!(r.e3 && r.e3.ok === false), { e3: r.e3 });
+      const expDir = path.join(ROOT, '.dsh-dev', 'experiments');
+      fs.mkdirSync(expDir, { recursive: true });
+      const winner = r.e2 && r.e2.ok ? 'allow' : 'block';
+      const md = [
+        '# DNR 优先级实验（2026-12-04，Chrome 158.0.8127.107）',
+        '',
+        '同一套 `tests/browser` server + CDP；临时禁用 easylist / adguard，直接添加动态规则后从 page.test 发起 fetch。',
+        '',
+        '| 用例 | allow | block | 结果 |',
+        '|---|---|---|---|',
+        `| E1 | priority 2 | priority 1 | ${r.e1 && r.e1.ok ? 'allow 成功（HTTP 200）' : 'block 生效'} |`,
+        `| E2 | priority 2 | priority 2 | ${winner === 'allow' ? 'allow 成功（同优先级 allow 赢）' : 'block 生效（同优先级 block 赢）'} |`,
+        `| E3 | priority 2 | priority 101 | ${r.e3 && r.e3.ok ? 'allow 成功' : 'block 生效'} |`,
+        '',
+        '## 结论',
+        '',
+        winner === 'allow'
+          ? '- 生产放行优先级可以保持 2：同优先级 allow 赢；与 CORE(1) 不同级、与 101 不同级，设计不依赖同优先级。'
+          : '- 同优先级 block 赢。按计划把生产放行优先级从 2 调整为 3（仍 < 101，只多覆盖 easylist 的 priority=3 规则），并更新文档。',
+        '',
+      ].join('\n');
+      fs.writeFileSync(path.join(expDir, 'dnr-priority.md'), md, 'utf8');
+    } finally {
+      await closePage(ctx.browser, page);
+    }
+  } finally {
+    try {
+      await ctlEval(ctx, 'chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [1950001,1950002,1950003,1950011,1950012,1950013] })');
+    } catch { /* ignore */ }
+    try { await ctlEval(ctx, `chrome.declarativeNetRequest.updateEnabledRulesets(${JSON.stringify({ enableRulesetIds: ['easylist'] })})`); } catch { /* ignore */ }
+  }
+}
+
+async function runBuilds() {
+  // 本机验收环境对 stdio 管道有限制（spawnSync + pipe 会 EPERM）；按计划统一用 stdio:'ignore'，
+  // 只看退出码。构建脚本自己的输出已在本轮开发时单独人工核对过。
+  const run = (target) => {
+    const r = spawnSync(process.execPath, ['scripts/build-dist.mjs', '--target', target], {
+      cwd: ROOT,
+      stdio: 'ignore',
+      timeout: 120000,
+    });
+    return { target, status: r.status, signal: r.signal || null, error: r.error ? String(r.error) : null };
+  };
+  const chrome = run('chrome');
+  const firefox = run('firefox');
+  record('A8.build', 'node scripts/build-dist.mjs --target chrome 与 --target firefox 均通过',
+    chrome.status === 0 && firefox.status === 0, { chrome, firefox });
+}
+
+// ============ A9：页面不能靠伪造"播放"开关放行 ============
+async function testA9(ctx) {
+  await resetAll(ctx);
+  const FAKE = 'cdn-fake.test';
+  const page = await openScenarioPage(ctx.browser, ctx.port, 'baseline');
+  const contexts = [];
+  page.cdp.on((m) => { if (m.method === 'Runtime.executionContextCreated') contexts.push(m.params.context); });
+  try {
+    await page.cdp.send('Runtime.enable');
+    await sleep(500);
+
+    // ---- A9.1 合成事件（isTrusted=false）不得建立会话/放行
+    const syn = await page.cdp.eval(`(() => {
+      const v = document.createElement('video');
+      v.muted = true; v.style.cssText = 'width:2px;height:2px';
+      document.body.appendChild(v);
+      const ev = new Event('play', { bubbles: true });
+      const dispatched = v.dispatchEvent(ev);
+      return { dispatched: !!dispatched, isTrusted: ev.isTrusted, paused: v.paused, readyState: v.readyState };
+    })()`);
+    await sleep(1500);
+    const sessRaw1 = await ctlEval(ctx, 'chrome.storage.session.get({ mediaSessions: {} })');
+    const sess1 = (sessRaw1 && sessRaw1.mediaSessions) || {};
+    // 合成事件之后再去取一条该域的清单：仍应被拦（若会话被误建，这里就会放行）
+    const attempt1 = await page.cdp.eval(
+      `fetch('http://${FAKE}:${PORT}/media/fake.m3u8').then(r => ({ ok: r.ok, status: r.status })).catch(e => ({ ok: false, error: String(e) }))`
+    );
+    await sleep(1200);
+    const rules1 = await getRules(ctx);
+    const grants1 = await getGrants(ctx);
+    const allowFake = rules1.filter((r) => r.action && r.action.type === 'allow' &&
+      r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes(FAKE));
+    const grantFake = grants1.filter((g) => g.host === FAKE);
+    record('A9.1', '合成 play 事件（isTrusted=false）不建立会话、不放行', 
+      !!syn && syn.isTrusted === false && Object.keys(sess1).length === 0 && allowFake.length === 0 && grantFake.length === 0,
+      { syn, sessions: sess1, attempt: attempt1, allowFake, grantFake });
+
+    // ---- A9.2 只发 media-hints（没有真实播放）不得建立会话
+    //  ① 静态：后台 handleMediaHintsMessage 必须在“没有该标签页会话”时直接忽略（不许新建会话）
+    //  ② 运行：从扩展页发 media-hints（没有 tab 上下文）→ 必须被拒（no_tab），且不产生会话/放行
+    let hintsGuard = false;
+    try {
+      const bgSrc = fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8');
+      const at = bgSrc.indexOf('async function handleMediaHintsMessage');
+      const body = at >= 0 ? bgSrc.slice(at, at + 2000) : '';
+      hintsGuard = /if \(!mediaSessions\.has\(tabId\)\)\s*return\s*\{\s*ok:\s*true,\s*ignored:\s*true\s*\}/.test(body);
+    } catch { hintsGuard = false; }
+    let hintsResult = null;
+    let hintsError = null;
+    try {
+      hintsResult = await ctlMessage(ctx, { type: 'media-hints', hosts: [FAKE] });
+    } catch (e) { hintsError = String(e); }
+    await sleep(1200);
+    const sessRaw2 = await ctlEval(ctx, 'chrome.storage.session.get({ mediaSessions: {} })');
+    const sess2 = (sessRaw2 && sessRaw2.mediaSessions) || {};
+    const rules2 = await getRules(ctx);
+    const grants2 = await getGrants(ctx);
+    const allowFake2 = rules2.filter((r) => r.action && r.action.type === 'allow' &&
+      r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes(FAKE));
+    // 扩展页在标签页里运行，因此 sender.tab 存在；此时应命中“没有该标签页会话 → 直接忽略”分支。
+    const rejected = !!hintsResult && (
+      hintsResult.ignored === true || hintsResult.error === 'no_tab' || hintsResult.ok === false
+    );
+    record('A9.2', '只有 media-hints（无真实播放）不建立会话、不放行',
+      hintsGuard && !hintsError && rejected && Object.keys(sess2).length === 0 &&
+      allowFake2.length === 0 && !grants2.some((g) => g.host === FAKE),
+      { staticGuardInBackground: hintsGuard, hintsResult, hintsError, sessions: sess2, allowFake: allowFake2,
+        isolatedWorldsSeen: contexts.filter((c) => typeof c.origin === 'string' && c.origin.startsWith('chrome-extension://')).length });
+  } finally {
+    await closePage(ctx.browser, page);
+    await sleep(800);
+  }
+
+  // ---- A9.3 真实播放仍然生效（防止把功能改死）
+  await resetAll(ctx);
+  const page2 = await openScenarioPage(ctx.browser, ctx.port, 'playlist');
+  try {
+    const t = await waitPageDone(page2);
+    await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      return rules.some((r) => r.action && r.action.type === 'allow' &&
+        r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-a.test'));
+    }, 8000, 250);
+    const rules3 = await getRules(ctx);
+    const allow = rules3.find((r) => r.action && r.action.type === 'allow' &&
+      r.condition && Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-a.test'));
+    const seg = t && t.results ? t.results.segment : null;
+    record('A9.3', '真实播放仍然生效：会话建立、allow 规则出现、分片 200',
+      !!allow && !!(seg && seg.ok && seg.status === 200),
+      { allow: allow || null, segment: seg });
+  } finally {
+    await closePage(ctx.browser, page2);
+    await sleep(800);
+  }
+}
+
+// ============ 2.7 S1–S6：安全策略 / 审计 / 信任边界 ============
+async function clearTtlOverride(ctx) {
+  await ctlEval(ctx, "chrome.storage.local.remove('mediaGrantTtlMs')");
+  await sleep(250);
+}
+
+async function getAudit(ctx) {
+  const v = await ctlEval(ctx, 'chrome.storage.local.get({ auditEvents: [] })');
+  return Array.isArray(v.auditEvents) ? v.auditEvents : [];
+}
+
+async function getOffers(ctx) {
+  try {
+    const res = await ctlMessage(ctx, { type: 'media-grants-list' });
+    const out = {};
+    if (res && Array.isArray(res.offers)) {
+      for (const o of res.offers) {
+        if (o && Number.isInteger(o.tabId)) out[String(o.tabId)] = o;
+      }
+    }
+    if (Object.keys(out).length) return out;
+    // 后台尚未就绪时回退到 storage.session
+    const v = await ctlEval(ctx, 'chrome.storage.session.get({ mediaOffers: {} })');
+    const raw = v && v.mediaOffers;
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch { return {}; }
+}
+
+async function findTabIdByUrl(ctx, urlPart) {
+  const tabs = await ctlEval(ctx, 'chrome.tabs.query({})');
+  const hit = (Array.isArray(tabs) ? tabs : []).find(t => typeof t.url === 'string' && t.url.includes(urlPart));
+  return hit && Number.isInteger(hit.id) ? hit.id : null;
+}
+
+async function testS1Tiers(ctx) {
+  const policy = await getPolicy(ctx);
+  const table = policy && policy.ok && policy.table ? policy.table : null;
+  const expected = {
+    lenient: { maxHosts: 8, ttl: 600000, types: ['media', 'xmlhttprequest', 'other'], auto: true },
+    standard: { maxHosts: 5, ttl: 300000, types: ['media', 'xmlhttprequest'], auto: true },
+    strict: { maxHosts: 2, ttl: 120000, types: ['media'], auto: true },
+    closed: { maxHosts: 1, ttl: 60000, types: ['media'], auto: false },
+  };
+  const tableOk = !!table && Object.keys(expected).every(k => {
+    const p = table[k];
+    const exp = expected[k];
+    return !!p && p.maxHostsPerTab === exp.maxHosts && p.ttlMs === exp.ttl &&
+      JSON.stringify([...p.resourceTypes].sort()) === JSON.stringify([...exp.types].sort()) &&
+      p.autoGrant === exp.auto;
+  });
+  record('S1.table', '四档策略表数值与设计定稿一致（上限 / TTL / 类型 / 是否自动）', tableOk, { table, policy });
+  if (!tableOk) return;
+
+  for (const level of Object.keys(expected)) {
+    await resetAll(ctx);
+    await clearTtlOverride(ctx);
+    await setSecurity(ctx, { securityLevel: level });
+    const exp = expected[level];
+    const page = await openScenarioPage(ctx.browser, ctx.port, 'hostlimitmedia');
+    try {
+      const done = await waitPageDone(page, 40000);
+      const results = (done && done.results) || {};
+      const grants = await getGrants(ctx);
+      const active = grants.filter(g => g && g.state === 'active' &&
+        (g.reasonCode === 'playlist_blocked' || g.reasonCode === 'direct_media'));
+      const hosts = [...new Set(active.map(g => g.host))];
+      const limitGrants = grants.filter(g => g && g.reasonCode === 'limit_reached');
+      const rules = await getRules(ctx);
+      const allow = rules.find(r => r.action && r.action.type === 'allow' && r.condition &&
+        Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-limit1.test'));
+
+      let firstOk = true;
+      let nextBlocked = true;
+      if (exp.auto) {
+        for (let i = 1; i <= exp.maxHosts; i++) {
+          if (!hosts.includes('cdn-limit' + i + '.test')) firstOk = false;
+        }
+        const nextIdx = exp.maxHosts + 1;
+        const nextHost = 'cdn-limit' + nextIdx + '.test';
+        nextBlocked = nextIdx > 9 || (!hosts.includes(nextHost) &&
+          limitGrants.some(g => g && g.host === nextHost));
+      } else {
+        // 封闭档位：不允许出现任何 active 自动放行
+        firstOk = active.length === 0;
+        nextBlocked = !hosts.includes('cdn-limit1.test');
+      }
+      const countOk = exp.auto ? hosts.length === exp.maxHosts : active.length === 0;
+      const typesOk = exp.auto
+        ? !!(allow && JSON.stringify([...allow.condition.resourceTypes].sort()) === JSON.stringify([...exp.types].sort()))
+        : !allow;
+      const ttlOk = exp.auto
+        ? active.some(g => Math.abs((Number(g.expiresAt) - Number(g.createdAt)) - exp.ttl) < 5000)
+        : true;
+      const limitRecorded = exp.auto && exp.maxHosts < 9 ? limitGrants.length >= 1 : true;
+
+      let offerOk = true;
+      let manualOk = true;
+      let manualInfo = null;
+      if (!exp.auto) {
+        const offers = await getOffers(ctx);
+        const offerList = Object.values(offers);
+        offerOk = offerList.length >= 1 && offerList.some(o => o && o.host && o.reason === 'manual_required');
+        const tabId = await findTabIdByUrl(ctx, 'scenario=hostlimitmedia');
+        const offer = offerList.find(o => o && o.host);
+        if (tabId && offer) {
+          const res = await ctlMessage(ctx, { type: 'manual-grant', tabId, host: offer.host });
+          const afterRules = await getRules(ctx);
+          const manualAllow = afterRules.find(r => r.action && r.action.type === 'allow' && r.condition &&
+            Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes(offer.host));
+          const afterGrants = await getGrants(ctx);
+          const mg = afterGrants.find(g => g && g.kind === 'manual' && g.state === 'active');
+          manualOk = !!(res && res.ok) && !!manualAllow && !!mg &&
+            JSON.stringify([...manualAllow.condition.resourceTypes].sort()) === JSON.stringify([...exp.types].sort()) &&
+            Math.abs((Number(mg.expiresAt) - Number(mg.createdAt)) - 60000) < 5000;
+          manualInfo = { res, manualGrant: mg || null, manualAllow: manualAllow || null };
+        } else {
+          manualOk = false;
+          manualInfo = { tabId, offer: offer || null };
+        }
+      }
+
+      record('S1.' + level, `档位 ${level}：规则类型 / 域名上限 / TTL / 手动入口与策略表一致`,
+        !!(done && firstOk && nextBlocked && countOk && typesOk && ttlOk && limitRecorded && offerOk && manualOk),
+        {
+          level, expected: exp, firstOk, nextBlocked, countOk, typesOk, ttlOk, limitRecorded,
+          offerOk, manualOk, manualInfo, activeHosts: hosts, activeCount: active.length,
+          limitGrants: limitGrants.length, allow: allow || null, results,
+        });
+    } finally {
+      await closePage(ctx.browser, page);
+      await sleep(500);
+    }
+  }
+}
+
+async function testS2SecurityOff(ctx) {
+  await resetAll(ctx);
+  await clearTtlOverride(ctx);
+  await setSecurity(ctx, { securityLevel: 'lenient' });
+  let page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'switchoff');
+    const done = await waitPageDone(page);
+    const grant = (await getGrants(ctx)).find(g => g && g.host === 'cdn-a5.test' && g.state === 'active');
+    await setStorage(ctx, { securityEnabled: false });
+    const cleared = await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      const allow = rules.filter(r => r.action && r.action.type === 'allow' && r.condition &&
+        Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.length);
+      const gs = await getGrants(ctx);
+      return allow.length === 0 && gs.every(g => g.state !== 'active');
+    }, 2000, 100);
+
+    const mark = page.events.length;
+    await page.cdp.send('Page.navigate', { url: `http://page.test:${PORT}/?scenario=switchoff&run=2` });
+    await waitUntil(async () => {
+      try {
+        return (await page.cdp.eval('location.search.includes("run=2")')) === true &&
+          (await page.cdp.eval('window.__dfTest && window.__dfTest.done === true')) === true;
+      } catch { return false; }
+    }, 20000);
+    const t2 = await page.cdp.eval('window.__dfTest || null').catch(() => null);
+    const fails = failuresByUrl(page.events.slice(mark), 'cdn-a5.test:' + PORT + '/media/playlist.m3u8');
+    const gs2 = await getGrants(ctx);
+    const offers = await getOffers(ctx);
+    const audit = await getAudit(ctx);
+    const policyAudit = audit.some(e => e.category === 'policy' && e.action === 'security_config' &&
+      e.detail && e.detail.to && e.detail.to.enabled === false);
+
+    record('S2', '总开关关掉：2 秒内清空且不再新增自动放行；重载后媒体请求仍被拦',
+      !!grant && !!done && cleared && hasBlocked(fails) &&
+      !!(t2 && t2.results && t2.results.playlist && t2.results.playlist.ok === false &&
+         t2.results.playlist_retry && t2.results.playlist_retry.ok === false) &&
+      gs2.every(g => g.state !== 'active') && Object.keys(offers).length === 0 && policyAudit,
+      { grant: grant || null, cleared, failures: fails.map(f => f.errorText), results: t2 && t2.results,
+        activeAfter: gs2.filter(g => g.state === 'active'), offers, policyAudit });
+  } finally {
+    await setStorage(ctx, { securityEnabled: true });
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testS3StrictPause(ctx) {
+  await resetAll(ctx);
+  await clearTtlOverride(ctx);
+  await setSecurity(ctx, { securityLevel: 'strict' });
+  let page = null;
+  try {
+    page = await openScenarioPage(ctx.browser, ctx.port, 'tabclose');
+    await waitPageDone(page);
+    const grant = await waitUntil(async () => {
+      const gs = await getGrants(ctx);
+      return gs.find(g => g && g.host === 'cdn-a4.test' && g.state === 'active' && Number.isInteger(g.ruleId)) || false;
+    }, 10000, 250);
+    let paused = false;
+    try {
+      paused = await page.cdp.eval('(function(){ const a = document.getElementById("tone"); a.pause(); return a.paused; })()');
+    } catch { paused = false; }
+    const gone = grant
+      ? await waitUntil(async () => {
+        const rules = await getRules(ctx);
+        return !rules.some(r => r.id === grant.ruleId);
+      }, 10000, 200)
+      : false;
+    const after = grant ? (await getGrants(ctx)).find(g => g.id === grant.id) : null;
+    const audit = await getAudit(ctx);
+    const pauseAudit = audit.some(e => e.category === 'grant' && e.action === 'media_revoke' && e.reason === 'pause');
+
+    record('S3', '严格档位：播放暂停后 10 秒内自动收回媒体规则（审计 reason=pause）',
+      !!grant && paused === true && !!gone && !!after && after.state === 'revoked' && pauseAudit,
+      { grant: grant || null, paused, gone, audit: after || null, pauseAudit });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testS4AuditExport(ctx) {
+  await resetAll(ctx);
+  await clearTtlOverride(ctx);
+  await setSecurity(ctx, { securityLevel: 'lenient' });
+  let page = null;
+  try {
+    // policy（上面的 setSecurity）+ grant + boundary + maintenance
+    page = await openScenarioPage(ctx.browser, ctx.port, 'playlist');
+    await waitPageDone(page);
+    const bad = await ctlMessage(ctx, { type: 'media-hints', hosts: 'not-an-array' });
+    await ctlEval(ctx, `chrome.declarativeNetRequest.updateDynamicRules(${JSON.stringify({
+      addRules: [{
+        id: 3000123, priority: 2, action: { type: 'allow' },
+        condition: { initiatorDomains: ['page.test'], requestDomains: ['orphan-audit.test'], resourceTypes: ['media'] },
+      }],
+    })})`);
+    const rec = await ctlMessage(ctx, { type: 'reconcile-now' });
+    await waitUntil(async () => !(await getRules(ctx)).some(r => r.id === 3000123), 8000, 200);
+    await sleep(600);
+
+    const audit = await getAudit(ctx);
+    const cats = new Set(audit.map(e => e.category));
+    const four = ['policy', 'grant', 'boundary', 'maintenance'].every(c => cats.has(c));
+    const reconcileAudit = audit.some(e => e.category === 'maintenance' && e.action === 'reconcile' &&
+      e.detail && Number(e.detail.orphanTransient) >= 1);
+    const html = await ctlEval(ctx, 'window.__dfBuildAuditHtml ? window.__dfBuildAuditHtml() : ""');
+    const htmlOk = typeof html === 'string' && html.length > 3000 &&
+      html.startsWith('<!doctype html') && html.includes('<style>') && !html.includes('<script') &&
+      ['安全策略表', '事件表', '策略变更', '放行与收回', '信任边界', '自动对账'].every(s => html.includes(s));
+    let file = null;
+    if (htmlOk) {
+      const outDir = path.join(ROOT, '.dsh-dev', 'qa');
+      fs.mkdirSync(outDir, { recursive: true });
+      const f = path.join(outDir, 'audit-report-2.7.html');
+      fs.writeFileSync(f, html, 'utf8');
+      file = { path: f, size: fs.statSync(f).size };
+    }
+    const noUrls = !JSON.stringify(audit).includes('http://') && !JSON.stringify(audit).includes('https://');
+    const ui = await ctlEval(ctx, `({
+      securityCards: document.querySelectorAll('#security-levels .policy-item').length,
+      hasSecurityToggle: !!document.getElementById('security-enabled'),
+      auditRows: (document.getElementById('audit-body') && document.getElementById('audit-body').innerText) || '',
+      auditHeading: (document.body && document.body.innerText || '').includes('审计报告')
+    })`);
+    const uiOk = ui && ui.securityCards === 4 && ui.hasSecurityToggle === true &&
+      ui.auditHeading && /策略变更|放行与收回|信任边界|自动对账/.test(ui.auditRows);
+
+    record('S4', '审计四类事件齐全，且设置页审计区 / 导出单文件 HTML 可读（策略表 / 事件表 / 四类标签）',
+      four && reconcileAudit && !!bad && bad.ok === false && bad.error === 'bad_message' &&
+      !!(rec && rec.ok) && htmlOk && !!file && file.size > 3000 && noUrls && uiOk,
+      {
+        categories: [...cats], auditCount: audit.length, reconcileAudit, badResponse: bad, reconcile: rec,
+        htmlLength: typeof html === 'string' ? html.length : 0, htmlOk, file, noUrls, ui, uiOk,
+        sample: audit.slice(-4).map(e => ({ category: e.category, action: e.action, reason: e.reason })),
+      });
+  } finally {
+    if (page) await closePage(ctx.browser, page);
+    await sleep(500);
+  }
+}
+
+async function testS5TrustBoundary(ctx) {
+  await resetAll(ctx);
+  const snapshotKeys = ['mode', 'whitelist', 'pickerRules', 'customRules', 'customBatches',
+    'mediaGrants', 'enabledRulesets', 'securityEnabled', 'securityLevel', 'streamingGateEnabled', 'logs'];
+  const snap = async () => {
+    const storage = await ctlEval(ctx, `chrome.storage.local.get(${JSON.stringify(snapshotKeys)})`);
+    const rules = (await getRules(ctx)).map(r => stableJson(r)).sort();
+    return { storage: stableJson(storage), rules };
+  };
+  const before = await snap();
+
+  const malformed = [
+    { type: 'media-hints', hosts: 'not-an-array' },
+    { type: 'picker-remove', id: 123 },
+    { type: 'media-grants-revoke' },
+    { type: 'custom-add', text: 123 },
+    { type: 'manual-grant', host: 'ok.test', tabId: -1 },
+    { type: 'picker-toggle', id: 'x', active: 'yes' },
+  ];
+  const responses = [];
+  for (const m of malformed) {
+    try { responses.push(await ctlMessage(ctx, m)); }
+    catch (e) { responses.push({ error: 'throw:' + String(e) }); }
+  }
+  await sleep(700);
+  const after = await snap();
+  const allRejected = responses.every(r => r && r.ok === false && r.error === 'bad_message' && typeof r.reason === 'string');
+  const noSideEffects = stableJson(before) === stableJson(after);
+
+  // 孤儿规则：一条 allow（请求域名形态）+ 一条 block（urlFilter 形态）
+  await ctlEval(ctx, `chrome.declarativeNetRequest.updateDynamicRules(${JSON.stringify({
+    addRules: [
+      { id: 3000131, priority: 2, action: { type: 'allow' },
+        condition: { initiatorDomains: ['page.test'], requestDomains: ['orphan-s5.test'], resourceTypes: ['media'] } },
+      { id: 3000132, priority: 5000, action: { type: 'block' },
+        condition: { urlFilter: '|http://orphan-s5.test/', resourceTypes: ['script'] } },
+    ],
+  })})`);
+  const reconcile = await ctlMessage(ctx, { type: 'reconcile-now' });
+  const gone1 = await confirmRuleGone(ctx, 3000131, 8000);
+  const gone2 = await confirmRuleGone(ctx, 3000132, 8000);
+  await sleep(400);
+  const auditAfterReconcile = await getAudit(ctx);
+  const reconcileAudit = auditAfterReconcile.some(e => e.category === 'maintenance' && e.action === 'reconcile' &&
+    e.detail && Number(e.detail.releasedTransient) >= 2);
+
+  // 存储形状修复
+  await setStorage(ctx, {
+    whitelist: ['ok.test', 'ok.test', 'bad host', 42],
+    pickerRules: [
+      { id: 'bad1', hostname: 'bad..host', selector: '', active: true },
+      { id: 'good1', hostname: 'valid.test', selector: '.ad', url: 'not-a-url', dnrRuleIds: [1, 'x'], createdAt: 1, active: true },
+    ],
+    securityLevel: 'bogus',
+    mediaGrantTtlMs: 'not-a-number',
+    customRules: 'oops',
+  });
+  const validateRes = await ctlMessage(ctx, { type: 'validate-storage' });
+  await sleep(800);
+  const cleaned = await ctlEval(ctx, `chrome.storage.local.get({ whitelist: [], pickerRules: [], customRules: [], securityLevel: '', mediaGrantTtlMs: null })`);
+  const whitelistOk = JSON.stringify(cleaned.whitelist) === JSON.stringify(['ok.test']);
+  const pickerOk = Array.isArray(cleaned.pickerRules) && cleaned.pickerRules.length === 1 &&
+    cleaned.pickerRules[0].hostname === 'valid.test' && cleaned.pickerRules[0].url === null;
+  const levelOk = cleaned.securityLevel === 'standard';
+  const ttlRemoved = cleaned.mediaGrantTtlMs === null;
+  const customOk = Array.isArray(cleaned.customRules) && cleaned.customRules.length === 0;
+  const auditAfterValidate = await getAudit(ctx);
+  const repairedAudit = auditAfterValidate.some(e => e.category === 'boundary' && e.action === 'storage_repaired');
+
+  record('S5', '非法消息被拒且无副作用；孤儿规则清理记账；坏 storage 被修回安全形状',
+    allRejected && noSideEffects && !!reconcile && reconcile.ok === true && gone1 && gone2 &&
+    reconcileAudit && whitelistOk && pickerOk && levelOk && ttlRemoved && customOk && repairedAudit,
+    {
+      responses, noSideEffects, reconcile, gone1, gone2, reconcileAudit,
+      validateRes, cleaned, whitelistOk, pickerOk, levelOk, ttlRemoved, customOk, repairedAudit,
+    });
+
+  await resetAll(ctx);
+}
+
+async function testS6TierSmoke(ctx) {
+  const expected = {
+    lenient: { playRetry: true, segment: true, xhr: true, direct: true },
+    standard: { playRetry: true, segment: true, xhr: true, direct: true },
+    strict: { playRetry: false, segment: false, xhr: false, direct: true },
+    closed: { playRetry: false, segment: false, xhr: false, direct: false },
+  };
+  for (const level of Object.keys(expected)) {
+    await resetAll(ctx);
+    await clearTtlOverride(ctx);
+    await setSecurity(ctx, { securityLevel: level });
+    const exp = expected[level];
+    let page = null;
+    try {
+      page = await openScenarioPage(ctx.browser, ctx.port, 'tiercheck');
+      const done = await waitPageDone(page, 30000);
+      const results = (done && done.results) || {};
+      const firstBlocked = !!(results.playlist && results.playlist.ok === false);
+      const playRetry = !!(results.playlist_retry && results.playlist_retry.ok);
+      const segment = !!(results.segment && results.segment.ok && results.segment.status === 200);
+      const xhr = !!(results.xhr_js && results.xhr_js.ok && results.xhr_js.status === 200);
+      const scriptBlocked = !!(results.script_during_grant && results.script_during_grant.blocked === true);
+      // 假 MP4 不一定能解码，所以“直接媒体放行”以 CDP 看到 HTTP 200 响应为准，而不是 loadeddata。
+      const directResp = responsesByUrl(page.events, 'cdn-tier2.test:' + PORT + '/media/direct.mp4')
+        .filter(r => r.response && r.response.status === 200);
+      const direct = directResp.length > 0;
+      const rules = await getRules(ctx);
+      const allowHosts = rules
+        .filter(r => r.action && r.action.type === 'allow' && r.condition)
+        .flatMap(r => Array.isArray(r.condition.requestDomains) ? r.condition.requestDomains : [])
+        .filter(h => typeof h === 'string' && h.includes('cdn-tier'));
+      const allow = allowHosts.length ? allowHosts : null;
+      await closePage(ctx.browser, page);
+      page = null;
+      const gone = exp.direct
+        ? await waitUntil(async () => {
+          const rs = await getRules(ctx);
+          return !rs.some(r => r.action && r.action.type === 'allow' && r.condition &&
+            Array.isArray(r.condition.requestDomains) &&
+            r.condition.requestDomains.some(h => typeof h === 'string' && h.includes('cdn-tier')));
+        }, 10000, 200)
+        : true;
+
+      record('S6.' + level, `档位冒烟 ${level}：清单 / 分片 / 脚本 / XHR / 直接媒体 / 关页收回`,
+        firstBlocked && playRetry === exp.playRetry && segment === exp.segment &&
+        xhr === exp.xhr && scriptBlocked && direct === exp.direct &&
+        (exp.direct ? !!allow : !allow) && !!gone,
+        { level, expected: exp, firstBlocked, playRetry, segment, xhr, scriptBlocked, direct, allow, gone, results });
+    } finally {
+      if (page) await closePage(ctx.browser, page);
+      await sleep(400);
+    }
+  }
+}
+
+async function main() {
+  const startedAt = new Date().toISOString();
+  let server = null;
+  let chromeCtx = null;
+  let control = null;
+  let fatalError = null;
+  try {
+    if (PHASE === 'all') await runBuilds();
+    server = await startServer(PORT);
+    log(`[run] server on 127.0.0.1:${PORT}`);
+    chromeCtx = await launchChrome();
+    log(`[run] chrome devtools port ${chromeCtx.port}${chromeCtx.external ? ' (external browser)' : ', profile ' + chromeCtx.profileDir}`);
+    const browser = await connectBrowser(chromeCtx.port);
+    // Chrome 158 的 --load-extension 命令行开关在当前环境不生效；使用 CDP 的
+    // Extensions.loadUnpacked 加载同一个解压扩展，语义等价且可拿到扩展 ID。
+    // Chrome 刚启动时静态规则集可能还在解析；Extensions.loadUnpacked 偶尔会返回
+    // Internal error while parsing rules。重试几次，避免把启动竞态当成扩展坏了。
+    let loaded = null;
+    let loadError = null;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        loaded = await browser.send('Extensions.loadUnpacked', { path: EXT });
+        if (loaded && loaded.id) break;
+        loadError = new Error('Extensions.loadUnpacked returned no id');
+      } catch (e) {
+        loadError = e;
+      }
+      await sleep(1000);
+    }
+    if (!loaded || !loaded.id) {
+      throw new Error('Extensions.loadUnpacked failed: ' + (loadError ? String(loadError) : 'unknown'));
+    }
+    const extensionId = loaded.id;
+    const sw = await waitForTarget(chromeCtx.port, (t) =>
+      t.type === 'service_worker' && (t.url || '').includes('chrome-extension://' + extensionId) &&
+      /\/background\.js$/.test(t.url || ''), 15000);
+    if (!sw) {
+      record('SMOKE', '扩展 service worker 出现在 /json/list', false, {
+        extensionId,
+        targets: (await fetchJson(`http://127.0.0.1:${chromeCtx.port}/json/list`).catch(() => [])).map((t) => ({ type: t.type, url: t.url })),
+      });
+      throw new Error('extension service worker not found');
+    }
+    const swCdp = await CDP.connect(sw.webSocketDebuggerUrl, 'sw');
+    await swCdp.send('Runtime.enable');
+    // 目标刚出现时 execution context 可能尚未就绪（chrome 还是 undefined），重试到就绪。
+    const manifestVersion = await waitUntil(async () => {
+      try {
+        const v = await swCdp.eval('typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime.getManifest().version : ""');
+        return v === '2.7' ? v : false;
+      } catch { return false; }
+    }, 10000, 200);
+    record('SMOKE', '扩展 service worker 出现在 /json/list', !!manifestVersion, {
+      url: sw.url, extensionId, manifestVersion: manifestVersion || null,
+    });
+    if (!manifestVersion) throw new Error('unexpected extension manifest version: ' + manifestVersion);
+
+    control = await openControlPage(browser, chromeCtx.port, swCdp);
+    const ctx = { browser, port: chromeCtx.port, control, extensionId, swCdp };
+    await waitCoreRule(ctx, true, 10000);
+
+    if (PHASE === 'priority') {
+      await testPriority(ctx);
+    } else if (PHASE === 'f4') {
+      await testF4MessageSource(ctx);
+    } else if (PHASE === 'sec') {
+      for (const [group, fn] of [
+        ['S1', testS1Tiers],
+        ['S2', testS2SecurityOff],
+        ['S3', testS3StrictPause],
+        ['S4', testS4AuditExport],
+        ['S5', testS5TrustBoundary],
+        ['S6', testS6TierSmoke],
+      ]) {
+        try {
+          await fn(ctx);
+        } catch (e) {
+          record(group + '.crash', group + ' 场景异常', false, { error: String(e), stack: e && e.stack }, e);
+        }
+      }
+    } else if (PHASE === 'all') {
+      const tests = [
+        ['A1', testA1],
+        ['A2/A3', testA2A3],
+        ['A4.1', testA4a],
+        ['A4.2', testA4b],
+        ['A4.3', testA4c],
+        ['A4.4', testA4d],
+        ['A4.5', testA4e],
+        ['A4.6', testA4f],
+        ['A5', testA5],
+        ['A6', testA6],
+        ['A7.1', testA7a],
+        ['A7.2/3', testA7b],
+        ['F2-2', testF22HostLimit],
+        ['A8.1', testA8a],
+        ['A8.2', testA8b],
+        ['A8.3', testA8c],
+        ['A8.4', testA8d],
+        ['A8.5', testA8e],
+        ['A8.6', testA8f],
+        ['A9', testA9],
+        ['F4.source', testF4MessageSource],
+        ['F4.repeat', testF4Repeat],
+        ['S1', testS1Tiers],
+        ['S2', testS2SecurityOff],
+        ['S3', testS3StrictPause],
+        ['S4', testS4AuditExport],
+        ['S5', testS5TrustBoundary],
+        ['S6', testS6TierSmoke],
+      ];
+      for (const [group, fn] of tests) {
+        try {
+          await fn(ctx);
+        } catch (e) {
+          record(group + '.crash', group + ' 场景异常', false, { error: String(e), stack: e && e.stack }, e);
+        }
+      }
+    } else {
+      throw new Error('unknown --phase: ' + PHASE);
+    }
+  } catch (e) {
+    fatalError = e;
+    record('FATAL', '验收装置 fatal error', false, { error: String(e), stack: e && e.stack }, e);
+  } finally {
+    try { if (control) control.cdp.close(); } catch { /* ignore */ }
+    killChrome(chromeCtx);
+    await sleep(1200);
+    if (chromeCtx && chromeCtx.profileDir) {
+      try { fs.rmSync(chromeCtx.profileDir, { recursive: true, force: true }); }
+      catch (e) { log('[run] profile cleanup warning: ' + e.message); }
+    }
+    if (server) {
+      try { await server.close(); } catch { /* ignore */ }
+    }
+  }
+
+  const ok = results.length > 0 && results.every((r) => r.ok);
+  const out = {
+    phase: PHASE,
+    extension: EXT,
+    repeat: REPEAT,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    ok,
+    fatalError: fatalError ? String(fatalError) : null,
+    results,
+  };
+  fs.writeFileSync(path.join(HERE, 'last-run.json'), JSON.stringify(out, null, 2), 'utf8');
+  log('');
+  log('==================== SUMMARY ====================');
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.filter((r) => !r.ok);
+  log(`PASS ${passed} / ${results.length}`);
+  if (failed.length) {
+    log('FAILED:');
+    for (const f of failed) log('  - ' + f.id + ' ' + f.name);
+  }
+  log('last-run.json: ' + path.join(HERE, 'last-run.json'));
+  log(ok ? 'DEVRESULT=OK' : 'DEVRESULT=FAIL');
+  // 用 exit 而不是只设 exitCode：外接浏览器 / CDP / HTTP server 的残留句柄不应把验收进程挂住。
+  process.exit(ok ? 0 : 1);
+}
+
+main();

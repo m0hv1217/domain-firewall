@@ -492,6 +492,76 @@
     }
     .msg.error { color: var(--danger); }
     .msg.ok { color: var(--ok); }
+
+    /* ---------- 安全策略档位 ---------- */
+    .policy-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin: 10px 0 8px;
+    }
+    @media (max-width: 900px) {
+      .policy-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .policy-item {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 10px 12px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      cursor: pointer;
+      transition:
+        border-color var(--dur) var(--ease-standard),
+        background-color var(--dur-fast) var(--ease-standard),
+        transform var(--dur-fast) var(--ease-standard);
+    }
+    .policy-item:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .policy-item input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .policy-item.checked {
+      border-color: var(--brand);
+      background: var(--brand-soft);
+      box-shadow: inset 0 0 0 1px var(--brand);
+    }
+    .policy-item.checked .policy-name { color: var(--brand); }
+    .policy-name {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .policy-desc {
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-muted);
+    }
+
+    /* ---------- 审计类别 ---------- */
+    .audit-cat {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .audit-cat.policy      { background: var(--brand-soft); color: var(--brand); }
+    .audit-cat.grant       { background: var(--ok-soft);    color: var(--ok); }
+    .audit-cat.boundary    { background: var(--warn-soft);  color: var(--warn); }
+    .audit-cat.maintenance { background: var(--bg-hover);   color: var(--text-muted); }
+    .audit-result.rejected { color: var(--warn); }
+    .audit-result.failed   { color: var(--danger); }
+    .audit-result.repaired { color: var(--brand); }
   </style>
 </head>
 <body>
@@ -503,6 +573,100 @@
         <div class="brand-sub">日志 · 拾取 · 预算 · 规则集 · 自定义规则</div>
       </div>
     </header>
+
+    <!-- ================= 安全策略 ================= -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">安全策略</div>
+          <div class="card-subtitle">两个正交控件：总开关 + 严格度。四档的放行类型、域名上限、保留时长全部由同一张策略表驱动。</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="security-enabled" style="accent-color:var(--brand)"> 启用安全策略（关闭 = 回到只认白名单：不自动放行、也无手动放行）</label>
+        <span id="security-status" class="msg"></span>
+      </div>
+      <div id="security-levels" class="policy-grid"></div>
+      <div id="security-policy-text" class="hint"></div>
+    </section>
+
+    <!-- ================= 流媒体临时放行 ================= -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">流媒体临时放行</div>
+          <div class="card-subtitle">播放时临时放行媒体清单/分片；播放结束、暂停（严格/封闭）、关闭标签页或到期自动收回</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="streaming-gate-enabled" style="accent-color:var(--brand)"> 启用流媒体临时放行</label>
+        <span id="media-policy-summary" class="muted"></span>
+        <div class="spacer"></div>
+        <button id="media-refresh">刷新</button>
+        <button id="media-grants-clear" class="btn-danger">清空记录</button>
+      </div>
+      <div class="hint">放行类型、每标签页域名上限、停播后保留时长由上方安全策略档位决定；播放中每 60 秒心跳续期（严格/封闭档位的暂停不计入）。关闭流媒体开关或安全策略总开关会立即撤销全部放行。只放行策略表里的资源类型，脚本/样式仍按原规则拦截。</div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:150px">时间</th>
+              <th style="width:180px">域名</th>
+              <th style="width:180px">到期时间</th>
+              <th>原因</th>
+              <th style="width:150px">状态</th>
+              <th style="width:80px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="media-grant-body">
+            <tr><td colspan="6" class="empty">暂无放行记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= 审计报告 ================= -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <div class="card-title">审计报告</div>
+          <div class="card-subtitle">策略变更 / 放行与收回 / 信任边界 / 自动对账（最近 500 条，保存在本机）</div>
+        </div>
+        <span id="audit-count" class="count"></span>
+      </div>
+      <div class="toolbar">
+        <select id="audit-filter">
+          <option value="">全部类别</option>
+          <option value="policy">策略变更</option>
+          <option value="grant">放行与收回</option>
+          <option value="boundary">信任边界</option>
+          <option value="maintenance">自动对账</option>
+        </select>
+        <div class="spacer"></div>
+        <button id="audit-refresh">刷新</button>
+        <button id="audit-export" class="btn-primary">导出 HTML 报告</button>
+        <button id="audit-clear" class="btn-danger">清空</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:150px">时间</th>
+              <th style="width:92px">类别</th>
+              <th style="width:140px">动作</th>
+              <th style="width:70px">结果</th>
+              <th style="width:170px">站点 / 域名</th>
+              <th>说明</th>
+              <th style="width:90px">规则</th>
+            </tr>
+          </thead>
+          <tbody id="audit-body">
+            <tr><td colspan="7" class="empty">暂无审计事件</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="hint">导出为单文件 HTML：自带样式、无外部资源、不需要新增权限；内容来自本机存储，只记录主机名与决策原因，不落完整 URL。</div>
+    </section>
 
     <!-- ================= 日志 ================= -->
     <section class="card">

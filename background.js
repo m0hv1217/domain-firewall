@@ -1,3 +1,4 @@
+// 【队列纪律】严禁在 dnrQueue 任务内部调用 releaseTransientIds / releaseIdsFromPool / applyPickerDnrRule / sweepExpiredTransientRules / scheduleRulesUpdate / applyMode（详见下方流媒体临时放行一节的说明）。
 // ============ 依赖 ============
 // psl.js 已不再被 background 使用（"是否第三方"改由 DNR 的 domainType 判断）；
 // 它仍由 popup.html 单独加载，用于白名单输入校验。
@@ -35,6 +36,325 @@ const BATCH_PROGRESS_SAVE_INTERVAL = 1000;
 const RULESET_IDS = ['easylist', 'adguard-base'];
 
 const pendingRequests = new Map();
+
+// ============ 安全策略（2.7-C）：两个正交控件 ============
+// 总开关 securityEnabled：关掉 = 回到"只认白名单"，不自动放行、也不手动放行。
+// 严格度 securityLevel：四档。每档的类型集合 / 域名上限 / 放行时长 / 暂停是否即收
+// 全部由下面这张策略表驱动，媒体放行引擎只读表，不再写死特例。
+const SECURITY_ENABLED_KEY = 'securityEnabled';
+const SECURITY_LEVEL_KEY = 'securityLevel';
+const SECURITY_LEVELS = Object.freeze(['lenient', 'standard', 'strict', 'closed']);
+const DEFAULT_SECURITY_LEVEL = 'standard';
+const SECURITY_MEDIA_TTL_OVERRIDE_KEY = 'mediaGrantTtlMs';
+const SECURITY_MIGRATION_FLAG = 'mediaPolicyMigrationPending';
+const SCHEMA_VERSION_KEY = 'dfSchemaVersion';
+const SCHEMA_VERSION = '2.7';
+const MEDIA_TTL_OVERRIDE_MIN_MS = 10 * 1000;
+const MEDIA_TTL_OVERRIDE_MAX_MS = 24 * 60 * 60 * 1000;
+
+const SECURITY_POLICY_TABLE = Object.freeze({
+  lenient: Object.freeze({
+    level: 'lenient', label: '宽松',
+    summary: '自动放行 8 个域名 / 10 分钟；媒体 + XHR + 其它',
+    autoGrant: true, maxHostsPerTab: 8, ttlMs: 10 * 60 * 1000,
+    resourceTypes: Object.freeze(['media', 'xmlhttprequest', 'other']),
+    requireMediaExtension: false, pauseRevokes: false,
+    manualAllowed: true, manualTtlMs: 60 * 1000,
+  }),
+  standard: Object.freeze({
+    level: 'standard', label: '标准',
+    summary: '自动放行 5 个域名 / 5 分钟；媒体 + XHR（限媒体扩展）',
+    autoGrant: true, maxHostsPerTab: 5, ttlMs: 5 * 60 * 1000,
+    resourceTypes: Object.freeze(['media', 'xmlhttprequest']),
+    requireMediaExtension: true, pauseRevokes: false,
+    manualAllowed: true, manualTtlMs: 60 * 1000,
+  }),
+  strict: Object.freeze({
+    level: 'strict', label: '严格',
+    summary: '自动放行 2 个域名 / 2 分钟；仅媒体，暂停即收回',
+    autoGrant: true, maxHostsPerTab: 2, ttlMs: 2 * 60 * 1000,
+    resourceTypes: Object.freeze(['media']),
+    requireMediaExtension: true, pauseRevokes: true,
+    manualAllowed: true, manualTtlMs: 60 * 1000,
+  }),
+  closed: Object.freeze({
+    level: 'closed', label: '封闭',
+    summary: '不自动放行；只能手动放行单个域名 1 分钟（单次）',
+    autoGrant: false, maxHostsPerTab: 1, ttlMs: 60 * 1000,
+    resourceTypes: Object.freeze(['media']),
+    requireMediaExtension: true, pauseRevokes: true,
+    manualAllowed: true, manualTtlMs: 60 * 1000,
+  }),
+});
+
+let securityEnabled = true;
+let securityLevel = DEFAULT_SECURITY_LEVEL;
+let securityPolicy = SECURITY_POLICY_TABLE[securityLevel];
+let mediaTtlOverrideMs = null;
+
+function normalizeSecurityLevel(raw) {
+  return SECURITY_LEVELS.includes(raw) ? raw : DEFAULT_SECURITY_LEVEL;
+}
+
+function applySecurityState(enabled, level) {
+  securityEnabled = enabled !== false;
+  securityLevel = normalizeSecurityLevel(level);
+  securityPolicy = SECURITY_POLICY_TABLE[securityLevel];
+}
+
+function effectiveMediaTtlMs() {
+  return mediaTtlOverrideMs != null ? mediaTtlOverrideMs : securityPolicy.ttlMs;
+}
+
+function clampMediaTtlOverride(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(MEDIA_TTL_OVERRIDE_MIN_MS, Math.min(MEDIA_TTL_OVERRIDE_MAX_MS, n));
+}
+
+function securityPolicySnapshot() {
+  const p = securityPolicy;
+  return {
+    level: securityLevel,
+    label: p.label,
+    enabled: securityEnabled,
+    autoGrant: p.autoGrant,
+    maxHostsPerTab: p.maxHostsPerTab,
+    ttlMs: p.ttlMs,
+    effectiveTtlMs: effectiveMediaTtlMs(),
+    resourceTypes: [...p.resourceTypes],
+    requireMediaExtension: p.requireMediaExtension,
+    pauseRevokes: p.pauseRevokes,
+    manualAllowed: p.manualAllowed && securityEnabled,
+    manualTtlMs: p.manualTtlMs,
+  };
+}
+
+function securityPolicyTableView() {
+  const table = {};
+  for (const level of SECURITY_LEVELS) {
+    const p = SECURITY_POLICY_TABLE[level];
+    table[level] = {
+      level, label: p.label, summary: p.summary,
+      autoGrant: p.autoGrant, maxHostsPerTab: p.maxHostsPerTab,
+      ttlMs: p.ttlMs, resourceTypes: [...p.resourceTypes],
+      requireMediaExtension: p.requireMediaExtension,
+      pauseRevokes: p.pauseRevokes,
+      manualAllowed: p.manualAllowed, manualTtlMs: p.manualTtlMs,
+    };
+  }
+  return table;
+}
+
+// ============ 内部写入标记 & 稳定序列化 ============
+// 后台自己写 storage 时会触发 onChanged；用"期望值"把它们和用户/页面的外部写入区分开，
+// 避免审计/校验把自己的写入当成一次用户操作（也避免校验→写入→再校验的循环）。
+function stableValue(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableValue).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort()
+      .map(k => JSON.stringify(k) + ':' + stableValue(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+const internalWrites = new Map(); // storage key -> 最近一次内部写入的稳定值
+function markInternalWrite(key, value) {
+  internalWrites.set(key, stableValue(value));
+  setTimeout(() => { internalWrites.delete(key); }, 5000);
+}
+async function setInternal(obj) {
+  for (const [k, v] of Object.entries(obj)) markInternalWrite(k, v);
+  await chrome.storage.local.set(obj);
+}
+async function removeInternal(keys) {
+  for (const k of keys) markInternalWrite(k, undefined);
+  await chrome.storage.local.remove(keys);
+}
+
+// ============ 审计事件（2.7-A） ============
+// 四类：policy / grant / boundary / maintenance。落 storage.local.auditEvents（环形 500 条），
+// 设置页可筛选、可导出自带样式的单文件 HTML（不新增任何权限）。
+const AUDIT_KEY = 'auditEvents';
+const AUDIT_MAX_EVENTS = 500;
+const AUDIT_FLUSH_DELAY_MS = 80;
+const AUDIT_CATEGORIES = Object.freeze(['policy', 'grant', 'boundary', 'maintenance']);
+const AUDIT_CATEGORY_LABELS = Object.freeze({
+  policy: '策略变更', grant: '放行与收回', boundary: '信任边界', maintenance: '自动对账',
+});
+
+let auditCache = null;
+let auditReady = null;
+let auditDirty = false;
+let auditSaveTimer = null;
+const auditPending = [];
+let auditProcessing = false;
+
+function isAuditEvent(v) {
+  return !!v && typeof v === 'object' && typeof v.id === 'string' &&
+    AUDIT_CATEGORIES.includes(v.category) && typeof v.action === 'string' &&
+    Number.isFinite(Number(v.at));
+}
+
+function ensureAuditReady() {
+  if (!auditReady) {
+    auditReady = chrome.storage.local.get({ [AUDIT_KEY]: [] }).then(v => {
+      auditCache = Array.isArray(v[AUDIT_KEY])
+        ? v[AUDIT_KEY].filter(isAuditEvent).slice(-AUDIT_MAX_EVENTS)
+        : [];
+      return auditCache;
+    }).catch(e => {
+      console.warn('[Domain Firewall] 读取审计事件失败，按空处理', e);
+      auditCache = [];
+      return auditCache;
+    });
+  }
+  return auditReady;
+}
+
+function auditText(v, max = 300) {
+  return String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').slice(0, max);
+}
+
+function sanitizeAuditDetail(detail, depth = 0) {
+  if (detail == null) return null;
+  if (depth > 3) return '[depth]';
+  if (typeof detail === 'string') return auditText(detail, 300);
+  if (typeof detail === 'number') return Number.isFinite(detail) ? detail : null;
+  if (typeof detail === 'boolean') return detail;
+  if (Array.isArray(detail)) return detail.slice(0, 20).map(x => sanitizeAuditDetail(x, depth + 1));
+  if (typeof detail === 'object') {
+    const out = {};
+    for (const k of Object.keys(detail).slice(0, 30)) {
+      if (!/^[A-Za-z0-9_.-]{1,40}$/.test(k)) continue;
+      out[k] = sanitizeAuditDetail(detail[k], depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function auditEvent(ev) {
+  auditPending.push(ev);
+  processAuditQueue();
+}
+
+async function processAuditQueue() {
+  if (auditProcessing) return;
+  auditProcessing = true;
+  try {
+    await ensureAuditReady();
+    while (auditPending.length) {
+      const ev = auditPending.shift();
+      const at = Number.isFinite(Number(ev.at)) ? Number(ev.at) : Date.now();
+      const event = {
+        id: 'aud_' + at + '_' + Math.random().toString(36).slice(2, 8),
+        at,
+        category: AUDIT_CATEGORIES.includes(ev.category) ? ev.category : 'maintenance',
+        action: auditText(ev.action, 80) || 'unknown',
+        actor: auditText(ev.actor || 'system', 40),
+        result: auditText(ev.result || 'ok', 20),
+        site: auditText(ev.site || '', 253),
+        host: auditText(ev.host || '', 253),
+        reason: auditText(ev.reason || '', 120),
+        detail: sanitizeAuditDetail(ev.detail),
+        ruleIds: Array.isArray(ev.ruleIds)
+          ? ev.ruleIds.filter(n => Number.isInteger(n) && n > 0).slice(0, 20)
+          : [],
+        policy: { enabled: securityEnabled, level: securityLevel },
+      };
+      if (!auditCache) auditCache = [];
+      auditCache.push(event);
+      if (auditCache.length > AUDIT_MAX_EVENTS) {
+        auditCache.splice(0, auditCache.length - AUDIT_MAX_EVENTS);
+      }
+      auditDirty = true;
+    }
+    if (auditDirty) scheduleAuditFlush();
+  } catch (e) {
+    console.warn('[Domain Firewall] 记录审计事件失败', e);
+  } finally {
+    auditProcessing = false;
+    if (auditPending.length) processAuditQueue();
+  }
+}
+
+function scheduleAuditFlush() {
+  if (auditSaveTimer) return;
+  auditSaveTimer = setTimeout(() => {
+    auditSaveTimer = null;
+    flushAudit();
+  }, AUDIT_FLUSH_DELAY_MS);
+}
+
+async function flushAudit() {
+  if (auditSaveTimer) {
+    clearTimeout(auditSaveTimer);
+    auditSaveTimer = null;
+  }
+  if (!auditCache || !auditDirty) return;
+  auditDirty = false;
+  const data = auditCache.slice(-AUDIT_MAX_EVENTS);
+  try {
+    await setInternal({ [AUDIT_KEY]: data });
+  } catch (e) {
+    auditDirty = true;
+    console.warn('[Domain Firewall] 保存审计事件失败', e);
+  }
+}
+
+// ============ 安全配置初始化 / 2.6 → 2.7 迁移 ============
+let securityReady = null;
+
+async function bootstrapSecurity() {
+  await ensureAuditReady();
+  let v;
+  try {
+    v = await chrome.storage.local.get({
+      [SCHEMA_VERSION_KEY]: '',
+      [SECURITY_ENABLED_KEY]: true,
+      [SECURITY_LEVEL_KEY]: DEFAULT_SECURITY_LEVEL,
+      [SECURITY_MEDIA_TTL_OVERRIDE_KEY]: null,
+      [SECURITY_MIGRATION_FLAG]: false,
+    });
+  } catch (e) {
+    applySecurityState(true, DEFAULT_SECURITY_LEVEL);
+    return;
+  }
+  applySecurityState(v[SECURITY_ENABLED_KEY], v[SECURITY_LEVEL_KEY]);
+
+  if (!v[SCHEMA_VERSION_KEY]) {
+    // 2.6 及更早：自定义 TTL 曾直接驱动放行时长。2.7 起改由策略表决定，
+    // 旧值删掉，并请 initMediaState 清掉旧规则（类型/时长都可能与新档位不一致）。
+    try { await removeInternal([SECURITY_MEDIA_TTL_OVERRIDE_KEY]); } catch { /* ignore */ }
+    mediaTtlOverrideMs = null;
+    try {
+      await setInternal({
+        [SCHEMA_VERSION_KEY]: SCHEMA_VERSION,
+        [SECURITY_MIGRATION_FLAG]: true,
+      });
+    } catch (e) {
+      console.warn('[Domain Firewall] 写入 2.7 迁移标记失败', e);
+    }
+    auditEvent({
+      category: 'maintenance',
+      action: 'policy_migrated',
+      detail: { to: SCHEMA_VERSION, level: securityLevel, ttlOverrideRemoved: true },
+    });
+  } else {
+    mediaTtlOverrideMs = clampMediaTtlOverride(v[SECURITY_MEDIA_TTL_OVERRIDE_KEY]);
+  }
+}
+
+function ensureSecurityConfig() {
+  if (!securityReady) {
+    securityReady = bootstrapSecurity().catch(e => {
+      securityReady = null;
+      throw e;
+    });
+  }
+  return securityReady;
+}
 
 // ---- 记录模式的隐私开关（storage 键；保存前始终做脱敏）----
 // recordRequestBody：是否保存请求体。默认值集中在这里，想默认关闭改成 false 即可。
@@ -96,6 +416,24 @@ function hostMatches(ruleHost, pageHost) {
   const r = String(ruleHost).toLowerCase();
   const p = String(pageHost).toLowerCase();
   return p === r || p.endsWith('.' + r);
+}
+
+// 从消息的实际来源推导站点主机名（不采信消息内容里自称的 hostname）。
+// 顺序必须是 sender.origin → sender.url → sender.tab.url：iframe 里 sender.tab.url 是父页地址，
+// 先取它会把子 frame 的规则算到父页头上。取不到 http(s) 主机就返回 null（失败关闭，不回退消息内容）。
+function hostFromSender(sender) {
+  if (!sender) return null;
+  // 严格按 sender.origin -> sender.url -> sender.tab.url 的顺序取第一个存在的来源。
+  // 只要这个来源不是 http(s)（扩展页的 chrome-extension://、sandbox iframe 的 null 等）就失败返回，
+  // 不继续往后看否则 sandbox iframe 会退化到 sender.tab.url（父页地址），把子 frame 的规则算到父页头上。
+  // 也绝不回退到消息内容里自称的 hostname。
+  const raw = sender.origin || sender.url || (sender.tab && sender.tab.url) || '';
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return normalizeWhitelistEntry(u.hostname);
+  } catch { return null; }
 }
 
 // ============ 队列 ============
@@ -315,6 +653,1591 @@ function getInitiator(details) {
   try { return new URL(u).origin; } catch { return null; }
 }
 
+
+// ============ 信任边界（2.7-B） ============
+// 1) 消息形状白名单：每个 type 只认真实需要的字段/类型，形状不对直接 bad_message（无副作用）；
+// 2) 存储形状校验：启动 / 按需把被写坏的 storage 修回安全形状，并记 boundary 审计；
+// 3) 规则对账：动态规则与 storage 记录对不上时清孤儿、修记录，并记 maintenance 审计。
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+function isStr(v, min = 0, max = Infinity) {
+  return typeof v === 'string' && v.length >= min && v.length <= max;
+}
+function isHttpUrlString(v) {
+  if (!isStr(v, 1, 4096)) return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch { return false; }
+}
+function normalizeRuleIdList(raw) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter(n => Number.isInteger(n) && n > 0))].slice(0, 2000);
+}
+
+const MEDIA_GRANT_STATES = new Set(['active', 'expired', 'revoked', 'failed']);
+const MEDIA_GRANT_REASONS = new Set([
+  'playlist_blocked', 'direct_media', 'limit_reached', 'failed', 'manual_grant',
+  'manual_required', 'security_disabled', 'policy_changed',
+]);
+
+function validateStoredStateInternal(raw) {
+  const patch = {};
+  const remove = [];
+  const repairs = {};
+  const note = (key, n = 1) => { repairs[key] = (repairs[key] || 0) + n; };
+  const changed = (key) => { note(key); };
+
+  // mode
+  if (raw.mode !== undefined && !['block', 'record', 'off'].includes(raw.mode)) {
+    patch.mode = 'block'; changed('mode');
+  }
+
+  // whitelist：逐条 normalize，去重，丢弃非法项
+  if (raw.whitelist !== undefined) {
+    if (!Array.isArray(raw.whitelist)) {
+      patch.whitelist = []; changed('whitelist');
+    } else {
+      const out = [];
+      const seen = new Set();
+      let dropped = 0;
+      for (const item of raw.whitelist.slice(0, 5000)) {
+        if (typeof item !== 'string') { dropped++; continue; }
+        const d = normalizeWhitelistEntry(item);
+        if (!d) { dropped++; continue; }
+        if (seen.has(d)) { dropped++; continue; }
+        seen.add(d); out.push(d);
+      }
+      if (dropped || stableValue(out) !== stableValue(raw.whitelist)) {
+        patch.whitelist = out;
+        note('whitelist', Math.max(1, dropped));
+      }
+    }
+  }
+
+  // enabledRulesets：只留已知规则集
+  if (raw.enabledRulesets !== undefined) {
+    if (!Array.isArray(raw.enabledRulesets)) {
+      patch.enabledRulesets = ['easylist']; changed('enabledRulesets');
+    } else {
+      const out = [...new Set(raw.enabledRulesets.filter(x => typeof x === 'string' && RULESET_IDS.includes(x)))];
+      if (stableValue(out) !== stableValue(raw.enabledRulesets)) {
+        patch.enabledRulesets = out; changed('enabledRulesets');
+      }
+    }
+  }
+
+  // pickerRules
+  if (raw.pickerRules !== undefined) {
+    if (!Array.isArray(raw.pickerRules)) {
+      patch.pickerRules = []; changed('pickerRules');
+    } else {
+      const out = [];
+      let dropped = 0;
+      for (const r of raw.pickerRules.slice(0, 5000)) {
+        if (!isPlainObject(r) || !isStr(r.id, 1, 120)) { dropped++; continue; }
+        const hostname = normalizeWhitelistEntry(r.hostname);
+        if (!hostname || !isStr(r.selector, 1, 2048)) { dropped++; continue; }
+        const rec = {
+          id: r.id,
+          hostname,
+          selector: r.selector,
+          url: isHttpUrlString(r.url) ? r.url : null,
+          dnrRuleIds: normalizeRuleIdList(r.dnrRuleIds),
+          expiresAt: Number.isFinite(Number(r.expiresAt)) ? Number(r.expiresAt) : null,
+          dnrExpired: r.dnrExpired === true,
+          createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : Date.now(),
+          active: r.active !== false,
+        };
+        if (stableValue(rec) !== stableValue(r)) { note('pickerRules'); }
+        out.push(rec);
+      }
+      if (dropped) note('pickerRules', dropped);
+      if (stableValue(out) !== stableValue(raw.pickerRules)) patch.pickerRules = out;
+    }
+  }
+
+  // customRules
+  if (raw.customRules !== undefined) {
+    if (!Array.isArray(raw.customRules)) {
+      patch.customRules = []; changed('customRules');
+    } else {
+      const out = [];
+      let dropped = 0;
+      for (const r of raw.customRules.slice(0, 20000)) {
+        if (!isPlainObject(r) || !isStr(r.id, 1, 160) || !isStr(r.text, 1, 8192)) { dropped++; continue; }
+        const rec = {
+          id: r.id,
+          batchId: isStr(r.batchId, 0, 160) ? r.batchId : '',
+          text: r.text,
+          dnrRuleIds: normalizeRuleIdList(r.dnrRuleIds),
+          createdAt: Number.isFinite(Number(r.createdAt)) ? Number(r.createdAt) : Date.now(),
+          active: r.active !== false,
+          stale: r.stale === true,
+        };
+        if (stableValue(rec) !== stableValue(r)) note('customRules');
+        out.push(rec);
+      }
+      if (dropped) note('customRules', dropped);
+      if (stableValue(out) !== stableValue(raw.customRules)) patch.customRules = out;
+    }
+  }
+
+  // customBatches
+  if (raw.customBatches !== undefined) {
+    if (!Array.isArray(raw.customBatches)) {
+      patch.customBatches = []; changed('customBatches');
+    } else {
+      const out = [];
+      let dropped = 0;
+      for (const b of raw.customBatches.slice(0, 2000)) {
+        if (!isPlainObject(b) || !isStr(b.id, 1, 160)) { dropped++; continue; }
+        const num = (v) => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0;
+        const rec = {
+          id: b.id,
+          createdAt: num(b.createdAt),
+          totalLines: num(b.totalLines),
+          succeeded: num(b.succeeded),
+          conversionFailed: num(b.conversionFailed),
+          budgetRejected: num(b.budgetRejected),
+          deduped: num(b.deduped),
+          atomic: b.atomic === true,
+          failures: Array.isArray(b.failures) ? b.failures.slice(0, 500) : [],
+          dedupedLines: Array.isArray(b.dedupedLines) ? b.dedupedLines.slice(0, 500) : [],
+        };
+        if (stableValue(rec) !== stableValue(b)) note('customBatches');
+        out.push(rec);
+      }
+      if (dropped) note('customBatches', dropped);
+      if (stableValue(out) !== stableValue(raw.customBatches)) patch.customBatches = out;
+    }
+  }
+
+  // mediaGrants：非法条目丢弃，active 但没有规则 ID 的置 revoked；按条数上限保留最新
+  if (raw.mediaGrants !== undefined) {
+    if (!Array.isArray(raw.mediaGrants)) {
+      patch.mediaGrants = []; changed('mediaGrants');
+    } else {
+      const out = [];
+      let dropped = 0;
+      for (const g of raw.mediaGrants.slice(0, 2000)) {
+        if (!isPlainObject(g) || !isStr(g.id, 1, 160)) { dropped++; continue; }
+        const host = normalizeWhitelistEntry(g.host);
+        if (!host) { dropped++; continue; }
+        const state = MEDIA_GRANT_STATES.has(g.state) ? g.state : 'revoked';
+        const ruleId = Number.isInteger(g.ruleId) && g.ruleId > 0 ? g.ruleId : null;
+        const rec = {
+          id: g.id,
+          host,
+          initiatorHost: normalizeWhitelistEntry(g.initiatorHost) || '',
+          reasonCode: MEDIA_GRANT_REASONS.has(g.reasonCode) ? g.reasonCode : 'failed',
+          ruleId,
+          createdAt: Number.isFinite(Number(g.createdAt)) ? Number(g.createdAt) : Date.now(),
+          expiresAt: Number.isFinite(Number(g.expiresAt)) ? Number(g.expiresAt) : 0,
+          state: state === 'active' && !ruleId ? 'revoked' : state,
+          holders: Array.isArray(g.holders)
+            ? [...new Set(g.holders.filter(n => Number.isInteger(n) && n >= 0))].slice(0, 200)
+            : [],
+          present: ruleId != null && g.present === true,
+          kind: g.kind === 'manual' ? 'manual' : 'auto',
+          limit: Number.isFinite(Number(g.limit)) ? Number(g.limit) : null,
+          policyLevel: SECURITY_LEVELS.includes(g.policyLevel) ? g.policyLevel : null,
+          endedAt: Number.isFinite(Number(g.endedAt)) ? Number(g.endedAt) : null,
+        };
+        if (rec.state !== 'active') { rec.holders = []; rec.present = false; }
+        if (stableValue(rec) !== stableValue(g)) note('mediaGrants');
+        out.push(rec);
+      }
+      if (dropped) note('mediaGrants', dropped);
+      out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const capped = out.slice(0, 200);
+      if (capped.length !== out.length) note('mediaGrants', out.length - capped.length);
+      if (stableValue(capped) !== stableValue(raw.mediaGrants)) patch.mediaGrants = capped;
+    }
+  }
+
+  // logs：只做形状/容量层的修剪（内容校验留给写入端）
+  if (raw.logs !== undefined) {
+    if (!Array.isArray(raw.logs)) {
+      patch.logs = []; changed('logs');
+    } else {
+      const out = raw.logs.filter(isPlainObject).slice(-MAX_LOGS);
+      if (stableValue(out) !== stableValue(raw.logs)) patch.logs = out;
+    }
+  }
+
+  // 数值/布尔/枚举类设置
+  if (raw.transientTtlMs !== undefined) {
+    const n = Number(raw.transientTtlMs);
+    if (!Number.isFinite(n)) remove.push('transientTtlMs');
+    else if (n < TRANSIENT_TTL_MIN_MS || n > TRANSIENT_TTL_MAX_MS) {
+      patch.transientTtlMs = Math.max(TRANSIENT_TTL_MIN_MS, Math.min(TRANSIENT_TTL_MAX_MS, n));
+      changed('transientTtlMs');
+    }
+  }
+  if (raw.mediaGrantTtlMs !== undefined) {
+    const n = clampMediaTtlOverride(raw.mediaGrantTtlMs);
+    if (n == null) remove.push('mediaGrantTtlMs');
+    else if (n !== Number(raw.mediaGrantTtlMs)) {
+      patch.mediaGrantTtlMs = n; changed('mediaGrantTtlMs');
+    }
+  }
+  if (raw.securityLevel !== undefined && !SECURITY_LEVELS.includes(raw.securityLevel)) {
+    patch.securityLevel = DEFAULT_SECURITY_LEVEL; changed('securityLevel');
+  }
+  for (const key of ['securityEnabled', 'streamingGateEnabled', 'advancedMode', 'recordRequestBody', 'redactUrl']) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') remove.push(key);
+  }
+  if (raw.budgetConfig !== undefined && raw.budgetConfig !== null) {
+    if (!isPlainObject(raw.budgetConfig)) remove.push('budgetConfig');
+    else {
+      const normalized = normalizeBudgetConfig(raw.budgetConfig);
+      if (stableValue(normalized) !== stableValue(raw.budgetConfig)) {
+        patch.budgetConfig = normalized; changed('budgetConfig');
+      }
+    }
+  }
+  if (raw.auditEvents !== undefined) {
+    if (!Array.isArray(raw.auditEvents)) {
+      patch.auditEvents = []; changed('auditEvents');
+    } else {
+      const out = raw.auditEvents.filter(isAuditEvent).slice(-AUDIT_MAX_EVENTS);
+      if (stableValue(out) !== stableValue(raw.auditEvents)) patch.auditEvents = out;
+    }
+  }
+  if (raw.dfSchemaVersion !== undefined && !isStr(raw.dfSchemaVersion, 0, 40)) {
+    remove.push('dfSchemaVersion');
+  }
+
+  return { patch, remove, repairs };
+}
+
+let storageValidationInFlight = null;
+function validateStoredState() {
+  if (storageValidationInFlight) return storageValidationInFlight;
+  storageValidationInFlight = (async () => {
+    try {
+      const raw = await chrome.storage.local.get([
+        'mode', 'whitelist', 'enabledRulesets', 'pickerRules', 'customRules', 'customBatches',
+        'mediaGrants', 'logs', 'transientTtlMs', 'mediaGrantTtlMs', 'securityEnabled', 'securityLevel',
+        'streamingGateEnabled', 'advancedMode', 'recordRequestBody', 'redactUrl', 'budgetConfig',
+        'auditEvents', 'dfSchemaVersion',
+      ]);
+      const { patch, remove, repairs } = validateStoredStateInternal(raw);
+      if (Object.keys(patch).length) await setInternal(patch);
+      if (remove.length) {
+        try { await removeInternal(remove); } catch (e) {
+          console.warn('[Domain Firewall] 移除非法设置失败', e);
+        }
+      }
+      const keys = Object.keys(repairs);
+      if (keys.length || remove.length) {
+        auditEvent({
+          category: 'boundary',
+          action: 'storage_repaired',
+          result: 'repaired',
+          detail: { keys, counts: repairs, removed: remove },
+        });
+      }
+      return { ok: true, repaired: repairs, removed: remove, changed: Object.keys(patch).length };
+    } catch (e) {
+      console.warn('[Domain Firewall] 存储形状校验失败', e);
+      return { ok: false, reason: String(e) };
+    } finally {
+      storageValidationInFlight = null;
+    }
+  })();
+  return storageValidationInFlight;
+}
+
+// ---- 动态规则 ↔ storage 记录对账（清孤儿、修记录）----
+let reconcileInFlight = null;
+function reconcileRulesAndState(source = 'manual') {
+  if (reconcileInFlight) return reconcileInFlight;
+  reconcileInFlight = (async () => {
+    try {
+      await ensureMediaStateLoaded();
+    } catch (e) {
+      console.warn('[Domain Firewall] 对账前初始化媒体状态失败', e);
+    }
+
+    let dyn = [];
+    try {
+      dyn = await chrome.declarativeNetRequest.getDynamicRules();
+    } catch (e) {
+      return { ok: false, reason: 'get_dynamic_rules_failed', error: String(e) };
+    }
+    const dynIds = new Set(dyn.map(r => r.id));
+
+    const pickerRules = await getPickerRules();
+    const customRules = await getCustomRules();
+
+    // 记录声明拥有的规则 ID
+    const owned = { CORE: new Set([RULE_ID]), CUSTOM: new Set(), TRANSIENT: new Set() };
+    for (const r of customRules) {
+      for (const id of r.dnrRuleIds || []) if (Number.isInteger(id) && id > 0) owned.CUSTOM.add(id);
+    }
+    for (const r of pickerRules) {
+      for (const id of r.dnrRuleIds || []) if (Number.isInteger(id) && id > 0) owned.TRANSIENT.add(id);
+    }
+    for (const g of mediaGrantsCache) {
+      if (g && Number.isInteger(g.ruleId) && g.ruleId > 0) owned.TRANSIENT.add(g.ruleId);
+    }
+    for (const e of mediaRules.values()) {
+      if (Number.isInteger(e.ruleId) && e.ruleId > 0) owned.TRANSIENT.add(e.ruleId);
+    }
+
+    // 记录侧：规则已不在的动态 ID 从记录里摘掉
+    let repairedPicker = 0;
+    for (const r of pickerRules) {
+      const ids = Array.isArray(r.dnrRuleIds) ? r.dnrRuleIds : [];
+      const alive = ids.filter(id => dynIds.has(id));
+      if (alive.length !== ids.length) {
+        r.dnrRuleIds = alive;
+        if (!alive.length && r.expiresAt) r.dnrExpired = true;
+        repairedPicker++;
+      }
+    }
+    if (repairedPicker) await setPickerRules(pickerRules);
+
+    let repairedCustom = 0;
+    for (const r of customRules) {
+      const ids = Array.isArray(r.dnrRuleIds) ? r.dnrRuleIds : [];
+      const alive = ids.filter(id => dynIds.has(id));
+      if (alive.length !== ids.length) {
+        r.dnrRuleIds = alive;
+        if (!alive.length) r.stale = true;
+        repairedCustom++;
+      }
+    }
+    if (repairedCustom) await setCustomRules(customRules);
+
+    // 规则侧：按 ID 分段判断孤儿（CORE / CUSTOM / TRANSIENT；RESERVE 留给后续功能）
+    const orphanCustom = [];
+    const orphanTransient = [];
+    for (const r of dyn) {
+      const pool = inferPoolFromId(r.id);
+      if (pool === 'CUSTOM' && !owned.CUSTOM.has(r.id)) orphanCustom.push(r.id);
+      else if (pool === 'TRANSIENT' && !owned.TRANSIENT.has(r.id)) orphanTransient.push(r.id);
+    }
+
+    let releasedCustom = 0;
+    let releasedTransient = 0;
+    if (orphanCustom.length) {
+      const res = await releaseIdsFromPool('CUSTOM', orphanCustom);
+      if (res.ok) releasedCustom = orphanCustom.length;
+      else console.warn('[Domain Firewall] 清理 CUSTOM 孤儿被拒绝:', res.reason);
+    }
+    if (orphanTransient.length) {
+      const res = await releaseTransientIds(orphanTransient);
+      if (res.ok) releasedTransient = orphanTransient.length;
+      else console.warn('[Domain Firewall] 清理 TRANSIENT 孤儿被拒绝:', res.reason);
+    }
+
+    const result = {
+      ok: true,
+      dynamicTotal: dyn.length,
+      orphanCustom: orphanCustom.length,
+      orphanTransient: orphanTransient.length,
+      releasedCustom,
+      releasedTransient,
+      repairedPicker,
+      repairedCustom,
+    };
+    const touched = orphanCustom.length || orphanTransient.length ||
+      repairedPicker || repairedCustom || releasedCustom || releasedTransient;
+    if (touched || source !== 'startup') {
+      auditEvent({
+        category: 'maintenance',
+        action: 'reconcile',
+        result: touched ? 'repaired' : 'ok',
+        detail: { source, ...result },
+      });
+    }
+    return result;
+  })().finally(() => { reconcileInFlight = null; });
+  return reconcileInFlight;
+}
+
+// ---- 消息形状白名单 ----
+function validateMessageShape(type, msg) {
+  switch (type) {
+    case 'picker-add':
+      return isStr(msg.selector, 1, 2048) && (msg.url == null || isHttpUrlString(msg.url))
+        ? null : 'selector_or_url';
+    case 'picker-remove':
+      return isStr(msg.id, 1, 200) ? null : 'id';
+    case 'picker-toggle':
+      return isStr(msg.id, 1, 200) && typeof msg.active === 'boolean' ? null : 'id_or_active';
+    case 'picker-list':
+    case 'cosmetic-get':
+    case 'budget-snapshot':
+    case 'sweep-now':
+    case 'media-grants-list':
+    case 'media-grants-clear':
+    case 'custom-list':
+    case 'batch-progress-get':
+    case 'batch-progress-discard':
+    case 'reconcile-now':
+    case 'validate-storage':
+    case 'security-policy':
+    case 'audit-clear':
+      return null;
+    case 'media-session':
+      return ['start', 'stop', 'heartbeat', 'ended', 'unload'].includes(msg.phase) ? null : 'phase';
+    case 'media-hints':
+      return Array.isArray(msg.hosts) && msg.hosts.length <= 20 &&
+        msg.hosts.every(h => isStr(h, 1, 253)) ? null : 'hosts';
+    case 'media-grants-revoke': {
+      const hasAll = msg.all === true;
+      const hasGrant = isStr(msg.grantId, 1, 200);
+      const tabNum = Number(msg.tabId);
+      const hasTab = msg.tabId !== undefined && msg.tabId !== null && msg.tabId !== '' &&
+        Number.isInteger(tabNum) && tabNum > 0;
+      return (Number(hasAll) + Number(hasGrant) + Number(hasTab) === 1) ? null : 'one_selector';
+    }
+    case 'media-offer-clear':
+      if (msg.tabId === undefined) return null;
+      return Number.isInteger(Number(msg.tabId)) && Number(msg.tabId) >= 0 ? null : 'tabId';
+    case 'manual-grant': {
+      const tabNum = Number(msg.tabId);
+      return isStr(msg.host, 1, 253) && Number.isInteger(tabNum) && tabNum > 0 ? null : 'host_or_tab';
+    }
+    case 'custom-add-batch':
+    case 'custom-add':
+      return isStr(msg.text, 1, 2000000) &&
+        (msg.atomic === undefined || typeof msg.atomic === 'boolean') ? null : 'text_or_atomic';
+    case 'custom-remove':
+      return isStr(msg.id, 1, 200) ? null : 'id';
+    case 'custom-remove-batch':
+      return isStr(msg.batchId, 1, 200) ? null : 'batchId';
+    default:
+      return 'unknown_type';
+  }
+}
+
+// ============ 流媒体临时放行（Streaming Gate MVP） ============
+    // 【队列纪律】严禁在 dnrQueue 任务内部调用 releaseTransientIds / releaseIdsFromPool /
+    // applyPickerDnrRule / sweepExpiredTransientRules / scheduleRulesUpdate / applyMode。
+    // 媒体放行使用独立的 mediaGrantQueue 串行化：
+    //   - 纯撤销：mediaGrantQueue 内调用 releaseTransientIds（它在 dnrQueue 外排队）
+    //   - 新增规则：mediaGrantQueue 内 await dnrQueue(...)，且内部只调用 admitAndApplyInternal
+    const MEDIA_SESSION_KEY = 'mediaSessions';
+    const MEDIA_GRANTS_KEY = 'mediaGrants';
+    const MEDIA_OFFERS_KEY = 'mediaOffers';
+    const STREAMING_GATE_KEY = 'streamingGateEnabled';
+    const MEDIA_GRANT_TTL_KEY = 'mediaGrantTtlMs';   // 仅 QA / 调试覆盖；设置页不再暴露
+    const MEDIA_MAX_GRANTS = 200;
+    const MEDIA_MAX_OFFERS = 20;
+    const MEDIA_OFFER_TTL_MS = 10 * 60 * 1000;
+    const MEDIA_OFFERS_SAVE_DELAY_MS = 1000;
+    // > CORE(1) 才能生效，< 101 才不会压住高优先级广告规则。
+    // 同优先级（2 vs 2）的实测结论见 .dsh-dev/experiments/dnr-priority.md。
+    const MEDIA_RULE_PRIORITY = 2;
+    const MEDIA_SESSION_SAVE_DELAY_MS = 2000;
+    const MEDIA_GRANTS_SAVE_DELAY_MS = 2000;
+
+    const MEDIA_URL_RE = /(\.m3u8|\.mpd|\.ts|\.m4s|\.mp4|\.m4a|\.aac)(\?|#|$)/i;
+    const MEDIA_PLAYLIST_RE = /\.(m3u8|mpd)(\?|#|$)/i;
+    const MEDIA_REASON_TEXT = Object.freeze({
+      playlist_blocked: '播放器要的播放清单被拦住了，已临时放行',
+      direct_media: '播放器直接要的媒体文件被拦住了，已临时放行',
+      limit_reached: '本标签页已放行到当前档位的域名上限，这个域名没有放行',
+      failed: '放行失败：无法确定发起页面或媒体域名',
+      manual_required: '封闭档位不自动放行；可在弹窗里手动临时放行 1 分钟',
+      manual_grant: '手动临时放行（1 分钟，单次）',
+      security_disabled: '安全策略已关闭，不自动放行',
+      policy_changed: '安全档位变更，旧放行已收回',
+    });
+
+    let streamingGateEnabled = null;   // null = 尚未读取；false 在同步预筛里直接短路
+    let mediaGrantsCache = [];
+    let mediaStateInitPromise = null;
+    let mediaSessionSaveTimer = null;
+    let mediaGrantsSaveTimer = null;
+    let mediaGrantsDirty = false;
+
+    // tabId -> { frames:Set<number>, grantedHosts:Set<string>, hintHosts:Set<string>, lastActivityAt, createdAt }
+    const mediaSessions = new Map();
+    // `${initiatorHost}|${requestHost}` -> { ruleId, holders:Set<number>, grantId, createdAt, expiresAt }
+    const mediaRules = new Map();
+    const mediaGrantQueue = makeQueue();
+    // tabId -> { host, initiatorHost, reason, at }：封闭档位/上限被拦时留给弹窗的"手动放行"入口
+    const mediaOffers = new Map();
+    let mediaOffersSaveTimer = null;
+    let mediaOffersDirty = false;
+
+    async function ensureStreamingConfig() {
+      await ensureSecurityConfig();
+      if (streamingGateEnabled !== null) return;
+      try {
+        const v = await chrome.storage.local.get({
+          [STREAMING_GATE_KEY]: true,
+          [MEDIA_GRANT_TTL_KEY]: null,
+        });
+        streamingGateEnabled = v[STREAMING_GATE_KEY] !== false;
+        mediaTtlOverrideMs = clampMediaTtlOverride(v[MEDIA_GRANT_TTL_KEY]);
+      } catch (e) {
+        // 读取失败按关闭处理（失败关闭）
+        streamingGateEnabled = false;
+        mediaTtlOverrideMs = null;
+      }
+    }
+
+    function serializeMediaOffers() {
+      const out = {};
+      const now = Date.now();
+      for (const [tabId, offer] of mediaOffers) {
+        if (!offer || now - Number(offer.at || 0) > MEDIA_OFFER_TTL_MS) continue;
+        out[String(tabId)] = {
+          host: offer.host,
+          initiatorHost: offer.initiatorHost || '',
+          reason: offer.reason || 'manual_required',
+          at: Number(offer.at) || now,
+        };
+      }
+      return out;
+    }
+
+    async function persistMediaOffersNow() {
+      if (mediaOffersSaveTimer) {
+        clearTimeout(mediaOffersSaveTimer);
+        mediaOffersSaveTimer = null;
+      }
+      mediaOffersDirty = false;
+      try {
+        await chrome.storage.session.set({ [MEDIA_OFFERS_KEY]: serializeMediaOffers() });
+      } catch (e) {
+        console.warn('[Domain Firewall] 保存 mediaOffers 失败', e);
+      }
+    }
+
+    function scheduleMediaOffersPersist() {
+      mediaOffersDirty = true;
+      if (mediaOffersSaveTimer) return;
+      mediaOffersSaveTimer = setTimeout(() => {
+        mediaOffersSaveTimer = null;
+        if (mediaOffersDirty) persistMediaOffersNow();
+      }, MEDIA_OFFERS_SAVE_DELAY_MS);
+    }
+
+    async function loadMediaOffersFromStorage() {
+      let raw = {};
+      try {
+        const v = await chrome.storage.session.get({ [MEDIA_OFFERS_KEY]: {} });
+        raw = v[MEDIA_OFFERS_KEY] || {};
+      } catch { raw = {}; }
+      const now = Date.now();
+      for (const [key, value] of Object.entries(raw)) {
+        const tabId = Number(key);
+        if (!Number.isInteger(tabId) || tabId < 0 || !value || typeof value !== 'object') continue;
+        const host = normalizeWhitelistEntry(value.host);
+        const at = Number(value.at);
+        if (!host || !Number.isFinite(at) || now - at > MEDIA_OFFER_TTL_MS) continue;
+        if (!mediaOffers.has(tabId)) {
+          mediaOffers.set(tabId, {
+            host,
+            initiatorHost: normalizeWhitelistEntry(value.initiatorHost) || '',
+            reason: MEDIA_GRANT_REASONS.has(value.reason) ? value.reason : 'manual_required',
+            at,
+          });
+        }
+      }
+    }
+
+    function recordMediaOffer({ tabId, host, initiatorHost, reason = 'manual_required' }) {
+      if (!Number.isInteger(tabId) || tabId < 0) return false;
+      const prev = mediaOffers.get(tabId);
+      const now = Date.now();
+      if (prev && prev.host === host && now - Number(prev.at || 0) < 5000) return true;
+      mediaOffers.delete(tabId);
+      mediaOffers.set(tabId, {
+        host,
+        initiatorHost: initiatorHost || '',
+        reason: MEDIA_GRANT_REASONS.has(reason) ? reason : 'manual_required',
+        at: now,
+      });
+      while (mediaOffers.size > MEDIA_MAX_OFFERS) {
+        const first = mediaOffers.keys().next().value;
+        mediaOffers.delete(first);
+      }
+      scheduleMediaOffersPersist();
+      auditEvent({
+        category: 'grant',
+        action: 'grant_offer',
+        site: initiatorHost || '',
+        host,
+        reason,
+        detail: { tabId },
+      });
+      return true;
+    }
+
+    function clearMediaOffer(tabId) {
+      const had = mediaOffers.delete(tabId);
+      if (had) scheduleMediaOffersPersist();
+      return had;
+    }
+
+    function hostFromOrigin(raw) {
+      if (!raw) return null;
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        return normalizeWhitelistEntry(u.hostname);
+      } catch { return null; }
+    }
+
+    function hostFromRequestUrl(raw) {
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        return normalizeWhitelistEntry(u.hostname);
+      } catch { return null; }
+    }
+
+    function mediaRuleKey(initiatorHost, requestHost) {
+      return initiatorHost + '|' + requestHost;
+    }
+
+    function newMediaGrantId() {
+      return 'mg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    }
+
+    async function loadMediaGrantsFromStorage() {
+      const v = await chrome.storage.local.get({ [MEDIA_GRANTS_KEY]: [] });
+      mediaGrantsCache = Array.isArray(v[MEDIA_GRANTS_KEY]) ? v[MEDIA_GRANTS_KEY] : [];
+      return mediaGrantsCache;
+    }
+
+    async function persistMediaGrantsNow() {
+      if (mediaGrantsSaveTimer) {
+        clearTimeout(mediaGrantsSaveTimer);
+        mediaGrantsSaveTimer = null;
+      }
+      mediaGrantsDirty = false;
+      await chrome.storage.local.set({ [MEDIA_GRANTS_KEY]: mediaGrantsCache });
+    }
+
+    function scheduleMediaGrantsPersist() {
+      mediaGrantsDirty = true;
+      if (mediaGrantsSaveTimer) return;
+      mediaGrantsSaveTimer = setTimeout(() => {
+        mediaGrantsSaveTimer = null;
+        if (!mediaGrantsDirty) return;
+        persistMediaGrantsNow().catch(e => console.warn('[Domain Firewall] 保存 mediaGrants 失败', e));
+      }, MEDIA_GRANTS_SAVE_DELAY_MS);
+    }
+
+    function serializeMediaSessions() {
+      const out = {};
+      for (const [tabId, s] of mediaSessions) {
+        out[String(tabId)] = {
+          frames: [...s.frames],
+          grantedHosts: [...s.grantedHosts],
+          hintHosts: [...s.hintHosts],
+          lastActivityAt: s.lastActivityAt,
+          createdAt: s.createdAt,
+        };
+      }
+      return out;
+    }
+
+    async function flushMediaSessionsNow() {
+      if (mediaSessionSaveTimer) {
+        clearTimeout(mediaSessionSaveTimer);
+        mediaSessionSaveTimer = null;
+      }
+      try {
+        await chrome.storage.session.set({ [MEDIA_SESSION_KEY]: serializeMediaSessions() });
+      } catch (e) {
+        console.warn('[Domain Firewall] 保存 mediaSessions 失败', e);
+      }
+    }
+
+    function scheduleMediaSessionsSave() {
+      if (mediaSessionSaveTimer) return;
+      mediaSessionSaveTimer = setTimeout(() => {
+        mediaSessionSaveTimer = null;
+        flushMediaSessionsNow();
+      }, MEDIA_SESSION_SAVE_DELAY_MS);
+    }
+
+    async function loadMediaSessionsFromStorage() {
+      let raw = {};
+      try {
+        const v = await chrome.storage.session.get({ [MEDIA_SESSION_KEY]: {} });
+        raw = v[MEDIA_SESSION_KEY] || {};
+      } catch (e) {
+        raw = {};
+      }
+      // 不要 mediaSessions.clear()：initMediaState 可能与刚到达的 media-session / media-hints
+      // 并发，内存里更新的会话必须保留；storage 里的旧会话做并集合并。
+      for (const [key, value] of Object.entries(raw)) {
+        const tabId = Number(key);
+        if (!Number.isInteger(tabId) || tabId < 0 || !value || typeof value !== 'object') continue;
+        const incoming = {
+          frames: new Set(Array.isArray(value.frames) ? value.frames.filter(Number.isInteger) : []),
+          grantedHosts: new Set(Array.isArray(value.grantedHosts) ? value.grantedHosts.filter(x => typeof x === 'string') : []),
+          hintHosts: new Set(Array.isArray(value.hintHosts) ? value.hintHosts.filter(x => typeof x === 'string') : []),
+          lastActivityAt: Number(value.lastActivityAt) || Date.now(),
+          createdAt: Number(value.createdAt) || Date.now(),
+        };
+        const existing = mediaSessions.get(tabId);
+        if (!existing) {
+          mediaSessions.set(tabId, incoming);
+          continue;
+        }
+        for (const f of incoming.frames) existing.frames.add(f);
+        for (const h of incoming.grantedHosts) existing.grantedHosts.add(h);
+        for (const h of incoming.hintHosts) existing.hintHosts.add(h);
+        existing.lastActivityAt = Math.max(existing.lastActivityAt, incoming.lastActivityAt);
+        existing.createdAt = Math.min(existing.createdAt, incoming.createdAt);
+      }
+    }
+
+    /**
+     * 释放一批媒体规则。调用方必须保证不在 dnrQueue 内（本函数会进 dnrQueue）。
+     * 成功后才从 mediaRules 删除并把审计置为终态；失败则保留，等 sweep / 启动对账重试。
+     */
+    async function releaseMediaRuleEntries(entries, terminalState = 'revoked') {
+      const list = (entries || []).filter(Boolean);
+      const ids = [...new Set(list.map(e => e.ruleId).filter(n => Number.isInteger(n) && n > 0))];
+      if (!ids.length) return { ok: true };
+      let res;
+      try {
+        res = await releaseTransientIds(ids);
+      } catch (e) {
+        return { ok: false, reason: String(e) };
+      }
+      if (!res || !res.ok) return { ok: false, reason: (res && res.reason) || 'release_failed' };
+      for (const entry of list) {
+        mediaRules.delete(entry.key);
+        const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+        if (g) {
+          g.state = terminalState;
+          g.present = false;
+          g.holders = [];
+          g.endedAt = Date.now();   // 终态记下真实结束时刻，避免 UI 显示"未来的到期时间"
+        }
+      }
+      return { ok: true };
+    }
+
+    async function revokeTabFromMediaRulesInternal(tabId, terminalState = 'revoked') {
+      const toRelease = [];
+      const now = Date.now();
+      for (const [key, entry] of [...mediaRules]) {
+        if (!entry.holders.has(tabId)) continue;
+        entry.holders.delete(tabId);
+        const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+        if (g) {
+          g.holders = [...entry.holders].sort((a, b) => a - b);
+          g.present = true;
+          if (g.state !== 'active') g.state = 'active';
+          // 手动放行是"1 分钟单次"：不随其它标签页的触摸/心跳顺延。
+          if (g.kind !== 'manual') g.expiresAt = now + effectiveMediaTtlMs();
+        }
+        if (!entry.holders.size) {
+          toRelease.push({ key, ruleId: entry.ruleId, grantId: entry.grantId });
+        }
+      }
+      if (toRelease.length) {
+        await releaseMediaRuleEntries(toRelease, terminalState);
+      }
+      try { await persistMediaGrantsNow(); } catch (e) {
+        console.warn('[Domain Firewall] 保存撤销后的 mediaGrants 失败', e);
+      }
+    }
+
+    async function revokeGrantByIdInternal(grantId) {
+      const grant = mediaGrantsCache.find(g => g && g.id === grantId);
+      if (!grant) return { ok: false, reason: 'not_found' };
+      const entryKey = [...mediaRules.entries()].find(([, e]) => e.grantId === grantId);
+      if (entryKey) {
+        const [key, entry] = entryKey;
+        const res = await releaseMediaRuleEntries([{ key, ...entry }], 'revoked');
+        if (!res.ok) return res;
+      } else if (Number.isInteger(grant.ruleId)) {
+        try {
+          const res = await releaseTransientIds([grant.ruleId]);
+          if (!res.ok) return { ok: false, reason: res.reason || 'release_failed' };
+        } catch (e) {
+          return { ok: false, reason: String(e) };
+        }
+      }
+      grant.state = 'revoked';
+      grant.present = false;
+      grant.holders = [];
+      grant.endedAt = Date.now();
+      for (const session of mediaSessions.values()) session.grantedHosts.delete(grant.host);
+      await persistMediaGrantsNow();
+      scheduleMediaSessionsSave();
+      return { ok: true };
+    }
+
+    async function revokeAllMediaRulesInternal(terminalState = 'revoked') {
+      const ids = new Set();
+      for (const entry of mediaRules.values()) {
+        if (Number.isInteger(entry.ruleId)) ids.add(entry.ruleId);
+      }
+      for (const g of mediaGrantsCache) {
+        if (g && g.state === 'active' && Number.isInteger(g.ruleId)) ids.add(g.ruleId);
+      }
+      let releaseOk = true;
+      if (ids.size) {
+        try {
+          const res = await releaseTransientIds([...ids]);
+          releaseOk = !!(res && res.ok);
+          if (!releaseOk) console.warn('[Domain Firewall] 撤销全部媒体规则失败:', res && res.reason);
+        } catch (e) {
+          releaseOk = false;
+          console.warn('[Domain Firewall] 撤销全部媒体规则异常', e);
+        }
+      }
+      mediaRules.clear();
+      for (const g of mediaGrantsCache) {
+        if (g && g.state === 'active') {
+          g.state = terminalState;
+          g.present = false;
+          g.holders = [];
+          g.endedAt = Date.now();
+        }
+      }
+      mediaSessions.clear();
+      mediaOffers.clear();
+      scheduleMediaOffersPersist();
+      await persistMediaGrantsNow().catch(e => console.warn('[Domain Firewall] 保存清场后的 mediaGrants 失败', e));
+      await flushMediaSessionsNow();
+      return { ok: releaseOk };
+    }
+
+    // 手动放行 = 单域名 1 分钟单次：先收掉这个标签页已有的手动规则，再放行被拦的 host。
+    async function revokeManualGrantsForTabInternal(tabId) {
+      const entries = [];
+      for (const [key, entry] of [...mediaRules]) {
+        const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+        if (g && g.kind === 'manual' && entry.holders.has(tabId)) {
+          entries.push({ key, ruleId: entry.ruleId, grantId: entry.grantId });
+        }
+      }
+      if (entries.length) await releaseMediaRuleEntries(entries, 'revoked');
+    }
+
+    async function handleManualGrant(msg) {
+      await ensureStreamingConfig();
+      await ensureMediaStateLoaded();
+      if (!securityEnabled || !securityPolicy.manualAllowed) {
+        return { ok: false, error: 'security_disabled' };
+      }
+      const tabId = Number(msg.tabId);
+      if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, error: 'no_tab' };
+      const host = normalizeWhitelistEntry(msg.host);
+      if (!host) return { ok: false, error: 'bad_host' };
+
+      let tab = null;
+      try { tab = await chrome.tabs.get(tabId); } catch { return { ok: false, error: 'no_tab' }; }
+      const initiatorHost = hostFromOrigin(tab && tab.url);
+      if (!initiatorHost) return { ok: false, error: 'bad_page' };
+
+      // 只允许放行"后台真的记录过、且被拦下"的域名，避免弹窗被改成任意域名放行器。
+      const offer = mediaOffers.get(tabId);
+      if (!offer || offer.host !== host) return { ok: false, error: 'no_offer' };
+
+      if (!mediaSessions.has(tabId)) {
+        const now = Date.now();
+        mediaSessions.set(tabId, {
+          frames: new Set([0]), grantedHosts: new Set(), hintHosts: new Set(),
+          lastActivityAt: now, createdAt: now,
+        });
+      }
+
+      let result = { ok: false, reason: 'failed' };
+      await mediaGrantQueue(async () => {
+        await revokeManualGrantsForTabInternal(tabId);
+        result = await grantMediaHostInternal({
+          tabId, initiatorHost, requestHost: host,
+          reasonCode: 'manual_grant', kind: 'manual',
+          ttlMs: securityPolicy.manualTtlMs,
+        });
+        if (result.ok) {
+          clearMediaOffer(tabId);
+          await persistMediaGrantsNow().catch(() => {});
+          scheduleMediaSessionsSave();
+        }
+      });
+      if (!result.ok) return { ok: false, error: result.reason || 'failed' };
+      return { ok: true, grant: result.grant, ttlMs: securityPolicy.manualTtlMs, level: securityLevel };
+    }
+
+    function handleMediaOfferClear(msg) {
+      const tabId = msg.tabId === undefined ? null : Number(msg.tabId);
+      if (tabId == null) return { ok: true, cleared: false };
+      const had = clearMediaOffer(tabId);
+      if (had) {
+        auditEvent({ category: 'grant', action: 'grant_offer_ignored', detail: { tabId } });
+      }
+      return { ok: true, cleared: had };
+    }
+
+    /**
+     * 启动 / SW 唤醒后的对账：
+     * - storage.session（浏览器重启清空）与 storage.local 审计、DNR 实际规则三者对齐；
+     * - 删除没有审计归属的 TRANSIENT allow 规则（孤儿）；
+     * - active 但规则已不存在的审计置 revoked；没有存活会话的 holders 剔除。
+     */
+    async function initMediaState() {
+      await ensureStreamingConfig();
+
+      let dyn = [];
+      try {
+        await loadMediaSessionsFromStorage();
+        await loadMediaGrantsFromStorage();
+        await loadMediaOffersFromStorage();
+        dyn = await chrome.declarativeNetRequest.getDynamicRules();
+      } catch (e) {
+        console.error('[Domain Firewall] 初始化流媒体状态失败', e);
+        return;
+      }
+
+      const dynById = new Map(dyn.map(r => [r.id, r]));
+      const grantByRuleId = new Map();
+      let changed = false;
+      mediaRules.clear();
+
+      for (const g of mediaGrantsCache) {
+        if (!g || typeof g !== 'object') continue;
+        const hasRule = Number.isInteger(g.ruleId) && dynById.has(g.ruleId);
+        if (g.present !== hasRule) { g.present = hasRule; changed = true; }
+        if (g.state === 'active' && !hasRule) {
+          g.state = 'revoked';
+          g.present = false;
+          g.holders = [];
+          changed = true;
+        }
+        if (g.state !== 'active' || !hasRule) continue;
+
+        const rule = dynById.get(g.ruleId);
+        const cond = (rule && rule.condition) || {};
+        const initiatorHost = Array.isArray(cond.initiatorDomains) ? cond.initiatorDomains[0] : null;
+        const requestHost = Array.isArray(cond.requestDomains) ? cond.requestDomains[0] : null;
+        if (!initiatorHost || !requestHost) {
+          g.state = 'revoked';
+          g.present = false;
+          g.holders = [];
+          changed = true;
+          continue;
+        }
+        const key = mediaRuleKey(initiatorHost, requestHost);
+        if (mediaRules.has(key)) {
+          // 同一 (initiator, request) 只允许一条规则；多出来的作为孤儿删掉
+          g.state = 'revoked';
+          g.holders = [];
+          changed = true;
+          continue;
+        }
+        const holders = (Array.isArray(g.holders) ? g.holders : []).filter(tabId =>
+          Number.isInteger(tabId) && mediaSessions.has(tabId));
+        if (holders.length !== (Array.isArray(g.holders) ? g.holders.length : 0)) {
+          g.holders = holders;
+          changed = true;
+        }
+        mediaRules.set(key, {
+          ruleId: g.ruleId,
+          holders: new Set(holders),
+          grantId: g.id,
+          createdAt: g.createdAt || Date.now(),
+          expiresAt: g.expiresAt || 0,
+        });
+        grantByRuleId.set(g.ruleId, g);
+      }
+
+      // 没有任何存活标签页持有的审计规则：释放
+      const zeroHolderEntries = [];
+      for (const [key, entry] of [...mediaRules]) {
+        if (!entry.holders.size) zeroHolderEntries.push({ key, ...entry });
+      }
+      if (zeroHolderEntries.length) {
+        await releaseMediaRuleEntries(zeroHolderEntries, 'revoked');
+        changed = true;
+      }
+
+      // 孤儿：TRANSIENT allow + requestDomains，但没有任何 active 审计拥有它
+      const activeRuleIds = new Set([...mediaRules.values()].map(e => e.ruleId));
+      const orphanIds = [];
+      for (const r of dyn) {
+        if (inferPoolFromId(r.id) !== 'TRANSIENT') continue;
+        if (!r.action || r.action.type !== 'allow') continue;
+        if (!r.condition || !Array.isArray(r.condition.requestDomains) || !r.condition.requestDomains.length) continue;
+        if (!activeRuleIds.has(r.id)) orphanIds.push(r.id);
+      }
+      if (orphanIds.length) {
+        try {
+          const res = await releaseTransientIds([...new Set(orphanIds)]);
+          if (res && res.ok) {
+            console.log('[Domain Firewall] 已清理', orphanIds.length, '条无审计归属的媒体规则');
+          } else {
+            console.warn('[Domain Firewall] 清理媒体孤儿规则被拒绝:', res && res.reason);
+          }
+        } catch (e) {
+          console.warn('[Domain Firewall] 清理媒体孤儿规则失败', e);
+        }
+      }
+
+      if (streamingGateEnabled === false) {
+        await revokeAllMediaRulesInternal('revoked');
+        changed = true;
+      }
+
+      // 2.7：安全策略关闭 / 从 2.6 迁移过来时，旧放行的类型与时长都不再符合策略表，
+      // 一律收回；播放器重试会按新档位重新建立（封闭档位则转成手动入口）。
+      let migrationPending = false;
+      try {
+        const v = await chrome.storage.local.get({ [SECURITY_MIGRATION_FLAG]: false });
+        migrationPending = v[SECURITY_MIGRATION_FLAG] === true;
+      } catch { /* 读不到就不迁移 */ }
+      if (!securityEnabled) {
+        await revokeAllMediaRulesInternal('revoked');
+        mediaOffers.clear();
+        scheduleMediaOffersPersist();
+        changed = true;
+      } else if (migrationPending) {
+        await revokeAllMediaRulesInternal('revoked');
+        mediaOffers.clear();
+        scheduleMediaOffersPersist();
+        changed = true;
+        auditEvent({
+          category: 'maintenance',
+          action: 'media_policy_migration_revoke',
+          detail: { level: securityLevel, reason: 'schema_2.7' },
+        });
+      }
+      if (migrationPending) {
+        try { await chrome.storage.local.set({ [SECURITY_MIGRATION_FLAG]: false }); } catch { /* ignore */ }
+      }
+
+      if (changed) {
+        await persistMediaGrantsNow().catch(e => console.warn('[Domain Firewall] 初始化后保存 mediaGrants 失败', e));
+      }
+      scheduleMediaSessionsSave();
+    }
+
+    function ensureMediaStateLoaded() {
+      if (!mediaStateInitPromise) {
+        mediaStateInitPromise = initMediaState().catch(e => {
+          mediaStateInitPromise = null;
+          throw e;
+        });
+      }
+      return mediaStateInitPromise;
+    }
+
+    function touchMediaSession(tabId, frameId) {
+      const now = Date.now();
+      let s = mediaSessions.get(tabId);
+      const created = !s;
+      if (!s) {
+        s = { frames: new Set(), grantedHosts: new Set(), hintHosts: new Set(), lastActivityAt: now, createdAt: now };
+        mediaSessions.set(tabId, s);
+      }
+      if (Number.isInteger(frameId) && frameId >= 0) s.frames.add(frameId);
+      s.lastActivityAt = now;
+      for (const entry of mediaRules.values()) {
+        if (!entry.holders.has(tabId)) continue;
+        const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+        if (g && g.kind === 'manual') continue;
+        entry.expiresAt = now + effectiveMediaTtlMs();
+        if (g) {
+          g.expiresAt = entry.expiresAt;
+          mediaGrantsDirty = true;
+        }
+      }
+      scheduleMediaSessionsSave();
+      if (mediaGrantsDirty) scheduleMediaGrantsPersist();
+      return { created };
+    }
+
+    async function ensureMediaGrantCapacityInternal() {
+      while (mediaGrantsCache.length >= MEDIA_MAX_GRANTS) {
+        const idx = mediaGrantsCache.findIndex(g => g && g.state !== 'active');
+        if (idx < 0) return false;
+        const old = mediaGrantsCache[idx];
+        if (Number.isInteger(old.ruleId)) {
+          let res;
+          try { res = await releaseTransientIds([old.ruleId]); }
+          catch (e) { return false; }
+          // 释放失败就不淘汰（沿用拾取记录的约定，避免孤儿）
+          if (!res || !res.ok) return false;
+        }
+        mediaGrantsCache.splice(idx, 1);
+      }
+      return true;
+    }
+
+    async function appendFailedMediaGrant({ host, initiatorHost, tabId, reasonCode = 'failed' }) {
+      if (!(await ensureMediaGrantCapacityInternal())) return false;
+      const now = Date.now();
+      mediaGrantsCache.push({
+        id: newMediaGrantId(),
+        host: host || '',
+        initiatorHost: initiatorHost || '',
+        reasonCode,
+        ruleId: null,
+        createdAt: now,
+        expiresAt: now + effectiveMediaTtlMs(),
+        state: 'failed',
+        holders: [],
+        present: false,
+        kind: 'auto',
+        limit: securityPolicy.maxHostsPerTab,
+        policyLevel: securityLevel,
+      });
+      try {
+        await persistMediaGrantsNow();
+      } catch (e) {
+        console.warn('[Domain Firewall] 记录媒体放行失败审计失败', e);
+        return false;
+      }
+      auditEvent({
+        category: 'grant',
+        action: 'grant_failed',
+        result: 'failed',
+        site: initiatorHost || '',
+        host: host || '',
+        reason: reasonCode,
+        detail: { tabId, level: securityLevel, maxHostsPerTab: securityPolicy.maxHostsPerTab },
+      });
+      return true;
+    }
+
+    /**
+     * 新增或复用一条媒体 allow 规则（必须在 mediaGrantQueue 内调用）。
+     * 策略表决定 resourceTypes / 上限 / TTL；手动放行额外把 TTL 压到单次 1 分钟。
+     * 先确认 DNR 写入成功，再写审计；写审计失败则回收刚建的规则，避免孤儿。
+     */
+    async function grantMediaHostInternal({ tabId, initiatorHost, requestHost, reasonCode, kind = 'auto', ttlMs = null }) {
+      const session = mediaSessions.get(tabId);
+      if (!session) return { ok: false, reason: 'no_session' };
+      const key = mediaRuleKey(initiatorHost, requestHost);
+      const now = Date.now();
+      const existing = mediaRules.get(key);
+      const ttl = ttlMs != null ? ttlMs : effectiveMediaTtlMs();
+
+      if (existing) {
+        const g = mediaGrantsCache.find(x => x && x.id === existing.grantId);
+        // 手动放行是"单域名 1 分钟单次"：只给发起它的那个标签页用，不跨标签页共享。
+        if (g && g.kind === 'manual' && kind !== 'manual' && !existing.holders.has(tabId)) {
+          return { ok: false, reason: 'manual_single_use' };
+        }
+        existing.holders.add(tabId);
+        // 手动放行不续期；自动放行按当前档位 TTL 顺延。
+        if (!g || g.kind !== 'manual') existing.expiresAt = now + ttl;
+        if (g) {
+          g.holders = [...existing.holders].sort((a, b) => a - b);
+          g.present = true;
+          g.state = 'active';
+          if (g.kind !== 'manual') g.expiresAt = existing.expiresAt;
+        }
+        session.grantedHosts.add(requestHost);
+        session.lastActivityAt = now;
+        await persistMediaGrantsNow().catch(e => console.warn('[Domain Firewall] 保存复用放行记录失败', e));
+        scheduleMediaSessionsSave();
+        return { ok: true, reused: true, grant: g || null };
+      }
+
+      // 分片只复用已有规则；没有 existing 分支时绝不新建审计条目。
+      // reasonCode 表达的是这个 host 为什么被放行：播放清单、或直接播放的媒体文件。
+      if (kind !== 'manual' && reasonCode !== 'playlist_blocked' && reasonCode !== 'direct_media') {
+        return { ok: false, reason: 'segment_requires_existing_rule' };
+      }
+
+      if (!(await ensureMediaGrantCapacityInternal())) return { ok: false, reason: 'grant_capacity_full' };
+
+      let created = null;
+      try {
+        await ensureBudgetReady();
+        created = await dnrQueue(async () => {
+          const ledger = getBudgetLedger();
+          const id = ledger.allocateRuleId('TRANSIENT');
+          const rule = {
+            id,
+            priority: MEDIA_RULE_PRIORITY,
+            action: { type: 'allow' },
+            condition: {
+              initiatorDomains: [initiatorHost],
+              requestDomains: [requestHost],
+              resourceTypes: [...securityPolicy.resourceTypes],
+            },
+          };
+          const res = await admitAndApplyInternal('TRANSIENT', { addRules: [rule], removeRuleIds: [] });
+          return { id, res, rule };
+        });
+      } catch (e) {
+        console.warn('[Domain Firewall] 写入媒体放行规则失败', e);
+        return { ok: false, reason: 'dnr_error' };
+      }
+      if (!created || !created.res || !created.res.ok) {
+        console.warn('[Domain Firewall] 媒体放行规则被预算拒绝:', created && created.res && created.res.reason);
+        return { ok: false, reason: (created && created.res && created.res.reason) || 'budget_rejected' };
+      }
+
+      const grant = {
+        id: newMediaGrantId(),
+        host: requestHost,
+        initiatorHost,
+        reasonCode,
+        ruleId: created.id,
+        createdAt: now,
+        expiresAt: now + ttl,
+        state: 'active',
+        holders: [tabId],
+        present: true,
+        kind,
+        limit: securityPolicy.maxHostsPerTab,
+        policyLevel: securityLevel,
+      };
+      const entry = {
+        ruleId: created.id,
+        holders: new Set([tabId]),
+        grantId: grant.id,
+        createdAt: now,
+        expiresAt: grant.expiresAt,
+      };
+      mediaRules.set(key, entry);
+      mediaGrantsCache.push(grant);
+      session.grantedHosts.add(requestHost);
+      session.lastActivityAt = now;
+      try {
+        await persistMediaGrantsNow();
+      } catch (e) {
+        mediaRules.delete(key);
+        mediaGrantsCache = mediaGrantsCache.filter(g => g !== grant);
+        try { await releaseTransientIds([created.id]); } catch { /* 启动对账会再清 */ }
+        console.warn('[Domain Firewall] 保存媒体放行审计失败，已回收规则', e);
+        return { ok: false, reason: 'storage_error' };
+      }
+      scheduleMediaSessionsSave();
+      auditEvent({
+        category: 'grant',
+        action: kind === 'manual' ? 'manual_grant' : 'media_grant',
+        site: initiatorHost,
+        host: requestHost,
+        reason: reasonCode || kind,
+        detail: {
+          tabId, kind, ttlMs: ttl, level: securityLevel,
+          resourceTypes: [...securityPolicy.resourceTypes],
+          maxHostsPerTab: securityPolicy.maxHostsPerTab,
+        },
+        ruleIds: [created.id],
+      });
+      return { ok: true, reused: false, grant };
+    }
+
+    async function handleMediaGrantBlocked(details) {
+      try {
+        await ensureStreamingConfig();
+        if (!streamingGateEnabled) return;
+        if (!securityEnabled) return;   // 总开关关掉：不自动放行、也不留手动入口
+        await ensureMediaStateLoaded();
+        const policy = securityPolicy;
+        // 标准/严格/封闭档位只处理媒体扩展名的请求；宽松档位允许其它同 host 子资源。
+        if (policy.requireMediaExtension && !MEDIA_URL_RE.test(details.url)) return;
+
+        const tabId = details.tabId;
+        const frameId = details.frameId;
+        const session = mediaSessions.get(tabId);
+        if (!session) return;
+        if (!session.frames.has(frameId)) return;
+
+        const state = await getState();
+        if (state.mode !== 'block') return;
+
+        const requestHost = hostFromRequestUrl(details.url);
+        if (!requestHost) return;
+        const whitelist = Array.isArray(state.whitelist) ? state.whitelist : [];
+        for (const w of whitelist) {
+          const wd = normalizeWhitelistEntry(w);
+          if (wd && hostMatches(wd, requestHost)) return;   // 白名单本来就不拦
+        }
+
+        const initiatorHost = hostFromOrigin(getInitiator(details));
+        if (!initiatorHost) {
+          await mediaGrantQueue(() => appendFailedMediaGrant({ host: requestHost, initiatorHost: '', tabId }));
+          return;
+        }
+        if (requestHost === initiatorHost) return;   // 同站请求不会被 CORE 拦，理论上到不了这里
+
+        const isPlaylist = MEDIA_PLAYLIST_RE.test(details.url);
+        // 直接由 <video>/<audio> 发起的媒体文件请求（资源类型 media）：它自己就是放行理由。
+        // 严格档位的 resourceTypes 只有 media，正是靠这条路径仍能放行直接播放的媒体。
+        const isDirectMedia = !isPlaylist && details.type === 'media' && MEDIA_URL_RE.test(details.url);
+
+        if (isPlaylist || isDirectMedia) {
+          // 封闭档位：没有任何自动放行，只把"被拦的域名"记成手动入口（弹窗里 1 分钟单次）。
+          if (!policy.autoGrant) {
+            recordMediaOffer({ tabId, host: requestHost, initiatorHost, reason: 'manual_required' });
+            auditEvent({
+              category: 'grant',
+              action: 'auto_grant_skipped',
+              result: 'skipped',
+              site: initiatorHost,
+              host: requestHost,
+              reason: 'manual_required',
+              detail: { tabId, level: securityLevel },
+            });
+            return;
+          }
+          // 清单/直接媒体是这条 host 的放行理由；规则若在（其它 tab 或本 tab 已放行）就复用，
+          // 规则若丢失则按原因重建，保证播放器重试能恢复。
+          if (!session.grantedHosts.has(requestHost) && session.grantedHosts.size >= policy.maxHostsPerTab) {
+            await mediaGrantQueue(() => appendFailedMediaGrant({
+              host: requestHost, initiatorHost, tabId, reasonCode: 'limit_reached',
+            }));
+            recordMediaOffer({ tabId, host: requestHost, initiatorHost, reason: 'limit_reached' });
+            return;
+          }
+          const reasonCode = isPlaylist ? 'playlist_blocked' : 'direct_media';
+          const res = await mediaGrantQueue(() => grantMediaHostInternal({
+            tabId, initiatorHost, requestHost, reasonCode,
+          }));
+          if (res && !res.ok) {
+            recordMediaOffer({ tabId, host: requestHost, initiatorHost, reason: res.reason || 'failed' });
+          }
+          return;
+        }
+
+        // 分片必须建立在同 host 播放清单已放行之上；并且只复用已有规则、不产生新审计条目。
+        if (!session.grantedHosts.has(requestHost)) return;
+        if (!mediaRules.has(mediaRuleKey(initiatorHost, requestHost))) return;
+        await mediaGrantQueue(() => grantMediaHostInternal({
+          tabId, initiatorHost, requestHost, reasonCode: null,
+        }));
+      } catch (e) {
+        console.error('[Domain Firewall] 流媒体放行处理失败', e);
+      }
+    }
+
+    async function handleMediaSessionMessage(msg, sender) {
+      await ensureStreamingConfig();
+      if (!streamingGateEnabled) return { ok: true, disabled: true };
+      if (!securityEnabled) return { ok: true, disabled: true };
+      await ensureMediaStateLoaded();
+      const tabId = sender && sender.tab && sender.tab.id;
+      if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, error: 'no_tab' };
+      const frameId = Number.isInteger(sender.frameId) ? sender.frameId : 0;
+      const phase = msg.phase;
+
+      if (phase === 'start') {
+        await mediaGrantQueue(async () => {
+          const existed = mediaSessions.has(tabId);
+          touchMediaSession(tabId, frameId);
+          // 首次 play 立即落盘，避免 play 上报后 2 秒节流窗口内 SW 被回收，storage 里还没有会话；
+          // 后续 touch 仍走 2 秒合并节流。
+          if (!existed) await flushMediaSessionsNow();
+        });
+      } else if (phase === 'stop') {
+        // 严格 / 封闭档位：暂停即收回。其它档位只记录活动时间，等 ended / 关页 / TTL。
+        if (securityPolicy.pauseRevokes) {
+          clearMediaOffer(tabId);
+          await mediaGrantQueue(async () => {
+            const s = mediaSessions.get(tabId);
+            if (s) { s.lastActivityAt = Date.now(); scheduleMediaSessionsSave(); }
+            mediaSessions.delete(tabId);
+            await revokeTabFromMediaRulesInternal(tabId, 'revoked');
+          });
+          auditEvent({
+            category: 'grant', action: 'media_revoke', result: 'revoked',
+            reason: 'pause', detail: { tabId, level: securityLevel },
+          });
+        } else {
+          await mediaGrantQueue(async () => {
+            const s = mediaSessions.get(tabId);
+            if (s) {
+              s.lastActivityAt = Date.now();
+              scheduleMediaSessionsSave();
+            }
+          });
+        }
+      } else if (phase === 'heartbeat') {
+        // 心跳只续期：不创建会话、不新增 host、不改变 holders、不写新审计条目。
+        await mediaGrantQueue(async () => {
+          const s = mediaSessions.get(tabId);
+          if (!s || !s.frames.has(frameId)) return;
+          const now = Date.now();
+          s.lastActivityAt = now;
+          let changed = false;
+          for (const entry of mediaRules.values()) {
+            if (!entry.holders.has(tabId)) continue;
+            const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+            if (g && g.kind === 'manual') continue;   // 手动放行 1 分钟单次，不续期
+            entry.expiresAt = now + effectiveMediaTtlMs();
+            if (g) {
+              g.expiresAt = entry.expiresAt;
+              changed = true;
+            }
+          }
+          scheduleMediaSessionsSave();
+          // 心跳的 storage.local 写入按 2 秒合并，避免 play 事件风暴放大写操作。
+          if (changed) scheduleMediaGrantsPersist();
+        });
+      } else if (phase === 'ended') {
+        await mediaGrantQueue(async () => {
+          mediaSessions.delete(tabId);
+          scheduleMediaSessionsSave();
+          await revokeTabFromMediaRulesInternal(tabId, 'revoked');
+        });
+        auditEvent({ category: 'grant', action: 'media_revoke', reason: 'ended', detail: { tabId } });
+      } else if (phase === 'unload') {
+        await mediaGrantQueue(async () => {
+          const s = mediaSessions.get(tabId);
+          let shouldRevoke = false;
+          if (frameId === 0) {
+            // 顶层页面卸载（刷新 / 导航 / 关闭）：整个 tab 的会话结束。
+            mediaSessions.delete(tabId);
+            shouldRevoke = true;
+          } else if (s) {
+            // iframe 单独卸载：只移除该 frame；没有其它 frame 时整个 tab 结束。
+            s.frames.delete(frameId);
+            s.lastActivityAt = Date.now();
+            if (s.frames.size === 0) {
+              mediaSessions.delete(tabId);
+              shouldRevoke = true;
+            }
+          } else {
+            shouldRevoke = true;
+          }
+          if (shouldRevoke) {
+            await revokeTabFromMediaRulesInternal(tabId, 'revoked');
+            auditEvent({ category: 'grant', action: 'media_revoke', reason: 'unload', detail: { tabId, frameId } });
+          }
+          scheduleMediaSessionsSave();
+        });
+      }
+      return { ok: true };
+    }
+
+    async function handleMediaHintsMessage(msg, sender) {
+      await ensureStreamingConfig();
+      if (!streamingGateEnabled) return { ok: true };
+      if (!securityEnabled) return { ok: true, disabled: true };
+      await ensureMediaStateLoaded();
+      const tabId = sender && sender.tab && sender.tab.id;
+      if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, error: 'no_tab' };
+      const frameId = Number.isInteger(sender.frameId) ? sender.frameId : 0;
+      const hosts = (Array.isArray(msg.hosts) ? msg.hosts : [])
+        .map(h => normalizeWhitelistEntry(h))
+        .filter(Boolean)
+        .slice(0, 20);
+      if (!hosts.length) return { ok: true, count: 0 };
+      // N-1：media-hints 只是已播放 frame 的补充线索，绝不创建会话。
+      // 未真实播放的页面单独发 hints 必须什么都不发生。
+      if (!mediaSessions.has(tabId)) return { ok: true, ignored: true };
+      const frameHost = hostFromOrigin(
+        (sender && sender.origin) || (sender && sender.url) || (sender && sender.tab && sender.tab.url)
+      );
+      await mediaGrantQueue(async () => {
+        const s = mediaSessions.get(tabId);
+        if (!s || !s.frames.has(frameId)) return;
+        let changed = false;
+        const now = Date.now();
+        for (const h of hosts) {
+          s.hintHosts.add(h);
+          if (!frameHost) continue;
+          const entry = mediaRules.get(mediaRuleKey(frameHost, h));
+          if (!entry) continue;
+          const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+          if (g && g.kind === 'manual') continue;   // 手动放行只给发起它的标签页用
+          entry.holders.add(tabId);
+          entry.expiresAt = now + effectiveMediaTtlMs();
+          if (g) {
+            g.holders = [...entry.holders].sort((a, b) => a - b);
+            g.present = true;
+            g.state = 'active';
+            g.expiresAt = entry.expiresAt;
+          }
+          s.grantedHosts.add(h);
+          changed = true;
+        }
+        s.lastActivityAt = now;
+        scheduleMediaSessionsSave();
+        if (changed) scheduleMediaGrantsPersist();
+      });
+      return { ok: true, count: hosts.length };
+    }
+
+    async function getMediaGrantsView() {
+      await ensureMediaStateLoaded();
+      let dyn = [];
+      try { dyn = await chrome.declarativeNetRequest.getDynamicRules(); } catch { dyn = []; }
+      const ids = new Set(dyn.map(r => r.id));
+      let changed = false;
+      for (const g of mediaGrantsCache) {
+        if (!g || typeof g !== 'object') continue;
+        const present = Number.isInteger(g.ruleId) && ids.has(g.ruleId);
+        if (g.present !== present) { g.present = present; changed = true; }
+        if (g.state === 'active' && !present) {
+          g.state = 'revoked';
+          g.holders = [];
+          changed = true;
+        }
+      }
+      if (changed) await persistMediaGrantsNow().catch(() => {});
+      return mediaGrantsCache
+        .filter(g => g && typeof g === 'object')
+        .map(g => ({ ...g, holders: Array.isArray(g.holders) ? [...g.holders] : [] }))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    }
+
+    async function sweepExpiredMediaGrants() {
+      await ensureStreamingConfig();
+      await ensureMediaStateLoaded();
+      const now = Date.now();
+
+      // 手动放行 = 1 分钟单次：到点直接收，不依赖标签页是否还在活动。
+      await mediaGrantQueue(async () => {
+        const manualExpired = [];
+        for (const [key, entry] of [...mediaRules]) {
+          const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+          if (!g || g.kind !== 'manual') continue;
+          if ((entry.expiresAt || g.expiresAt || 0) <= now) {
+            manualExpired.push({ key, ruleId: entry.ruleId, grantId: entry.grantId });
+          }
+        }
+        if (manualExpired.length) {
+          await releaseMediaRuleEntries(manualExpired, 'expired');
+          await persistMediaGrantsNow().catch(() => {});
+          auditEvent({
+            category: 'grant', action: 'media_expired', reason: 'manual_ttl',
+            detail: { count: manualExpired.length },
+            ruleIds: manualExpired.map(e => e.ruleId),
+          });
+        }
+      });
+
+      const expiredTabIds = [];
+      for (const [tabId, s] of [...mediaSessions]) {
+        if (now - s.lastActivityAt > effectiveMediaTtlMs()) expiredTabIds.push(tabId);
+      }
+      if (!expiredTabIds.length) {
+        // 仍要对账 present（防止 UI 显示 active 但规则已不在）
+        const grants = await getMediaGrantsView();
+        return { expiredTabs: 0, grants: grants.length };
+      }
+      for (const tabId of expiredTabIds) mediaSessions.delete(tabId);
+      scheduleMediaSessionsSave();
+      await mediaGrantQueue(async () => {
+        for (const tabId of expiredTabIds) {
+          await revokeTabFromMediaRulesInternal(tabId, 'expired');
+        }
+        await getMediaGrantsView();
+      });
+      auditEvent({
+        category: 'grant', action: 'media_expired', reason: 'idle_ttl',
+        detail: { expiredTabs: expiredTabIds.length, ttlMs: effectiveMediaTtlMs() },
+      });
+      return { expiredTabs: expiredTabIds.length };
+    }
 // ---- 脱敏 ----
 // 按 key 名脱敏（宁可多遮：author 之类的也会被遮，不影响排错）。
 const SENSITIVE_KEY_RE = /(pass(word|wd)?|pwd|secret|token|auth|cookie|credential|(api|access|private)[-_]?key|session|jwt|otp|cvv|cvc|card[-_]?(number|no)|ssn)/i;
@@ -624,12 +2547,16 @@ async function broadcastCosmeticUpdate() {
   }
 }
 
-async function addPickerRecord(msg) {
+async function addPickerRecord(msg, sender) {
+  // 站点归属只信 sender（content script 所在页），不读 msg.hostname：
+  // 后者是消息自称，网页/其它上下文可以随便填，采信它就能替别的站点写规则。
+  const host = hostFromSender(sender);
+  if (!host) return { ok: false, error: 'bad_source' };
   const { advancedMode = false } = await chrome.storage.local.get({ advancedMode: false });
   const rules = await getPickerRules();
   const record = {
     id: 'pick_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
-    hostname: msg.hostname, selector: msg.selector, url: msg.url || null,
+    hostname: host, selector: msg.selector, url: msg.url || null,
     dnrRuleIds: [], expiresAt: null, dnrExpired: false,
     createdAt: Date.now(), active: true,
   };
@@ -648,7 +2575,7 @@ async function addPickerRecord(msg) {
   rules.push(record);
   await setPickerRules(rules);
   broadcastCosmeticUpdate();
-  return { record, netError };
+  return { ok: true, record, netError };
 }
 
 async function removePickerRecord(id) {
@@ -1268,17 +3195,62 @@ async function removeCustomBatch(batchId) {
 
 // ============ 消息 ============
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // 第一道闸（同步）：只接受本扩展自己的上下文。
+  // 这是纵深防御，不是主防线：manifest 没有 externally_connectable，Chrome 只会把本扩展
+  // 自己的 content script / 扩展页消息投递到这里，网页无法伪造 sender.id。真正的主防线是
+  // 下面 cosmetic-get / picker-add 用 sender 推导站点，而不是采信 msg.hostname。
+  if (!sender || sender.id !== chrome.runtime.id) {
+    sendResponse({ ok: false, error: 'bad_sender' });
+    return false;
+  }
+  // 空消息保持原有的静默行为（不是未知 type）。
   if (!msg || !msg.type) return;
   (async () => {
     try {
+      // 2.7-B：消息形状白名单。未知 type 仍返回 unknown_type；已知 type 但字段形状不对返回
+      // bad_message，两种情况都不产生存储/规则副作用，并记 boundary 审计。
+      const shape = validateMessageShape(msg.type, msg);
+      if (shape) {
+        const error = shape === 'unknown_type' ? 'unknown_type' : 'bad_message';
+        auditEvent({
+          category: 'boundary',
+          action: 'message_rejected',
+          result: 'rejected',
+          site: hostFromSender(sender) || '',
+          reason: shape,
+          detail: {
+            type: auditText(msg.type, 60),
+            error,
+            senderKind: sender.tab ? 'tab' : 'extension',
+          },
+        });
+        sendResponse(shape === 'unknown_type'
+          ? { ok: false, error: 'unknown_type' }
+          : { ok: false, error: 'bad_message', reason: shape });
+        return;
+      }
+      // 需要标签页上下文的操作：缺 sender.tab 一律拒绝，避免用消息内容伪造归属。
+      if ((msg.type === 'picker-add' || msg.type === 'media-session' || msg.type === 'media-hints') &&
+          !(sender.tab && Number.isInteger(sender.tab.id) && sender.tab.id >= 0)) {
+        sendResponse({ ok: false, error: 'no_tab' });
+        return;
+      }
+      // picker-add 必须写到一个真实网页的站点名下。扩展页（设置页 / popup）虽然可能带 sender.tab，
+      // 但 URL 是 chrome-extension://，没有可归属的 http(s) 站点；这种情况同样按 no_tab 拒绝，
+      // 不能退回去采信 msg.hostname。
+      if (msg.type === 'picker-add' && !hostFromSender(sender)) {
+        sendResponse({ ok: false, error: 'no_tab' });
+        return;
+      }
       if (msg.type === 'cosmetic-get') {
         const rules = await getPickerRules();
-        const host = msg.hostname || '';
-        const matched = rules.filter(r => r.active && hostMatches(r.hostname, host));
+        // 只按消息来源的站点取规则；取不到 http(s) host 时返回空规则集。
+        // 消息里的 msg.hostname 仅作旧版兼容保留，不再采信（见 docs/HANDOFF.txt 26）。
+        const host = hostFromSender(sender);
+        const matched = host ? rules.filter(r => r.active && hostMatches(r.hostname, host)) : [];
         sendResponse({ rules: matched });
       } else if (msg.type === 'picker-add') {
-        const { record, netError } = await addPickerRecord(msg);
-        sendResponse({ ok: true, record, netError });
+        sendResponse(await addPickerRecord(msg, sender));
       } else if (msg.type === 'picker-remove') {
         await removePickerRecord(msg.id);
         sendResponse({ ok: true });
@@ -1291,9 +3263,91 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else if (msg.type === 'budget-snapshot') {
         const snap = await getBudgetSnapshot();
         sendResponse({ ok: true, snapshot: snap });
+      } else if (msg.type === 'security-policy') {
+        await ensureSecurityConfig();
+        sendResponse({
+          ok: true,
+          ...securityPolicySnapshot(),
+          levels: [...SECURITY_LEVELS],
+          table: securityPolicyTableView(),
+          categories: [...AUDIT_CATEGORIES],
+        });
+      } else if (msg.type === 'reconcile-now') {
+        await ensureSecurityConfig();
+        const result = await reconcileRulesAndState('manual');
+        sendResponse({ ok: !!(result && result.ok), result });
+      } else if (msg.type === 'validate-storage') {
+        const result = await validateStoredState();
+        sendResponse(result);
+      } else if (msg.type === 'audit-clear') {
+        await ensureAuditReady();
+        auditCache = [];
+        auditDirty = true;
+        await flushAudit();
+        auditEvent({
+          category: 'maintenance', action: 'audit_cleared', actor: 'user',
+          detail: { previous: 0 },
+        });
+        sendResponse({ ok: true });
       } else if (msg.type === 'sweep-now') {
         await sweepExpiredTransientRules();
+        await sweepExpiredMediaGrants();
         sendResponse({ ok: true });
+      } else if (msg.type === 'media-session') {
+        sendResponse(await handleMediaSessionMessage(msg, sender));
+      } else if (msg.type === 'media-hints') {
+        sendResponse(await handleMediaHintsMessage(msg, sender));
+      } else if (msg.type === 'media-grants-list') {
+        await ensureMediaStateLoaded();
+        const grants = await getMediaGrantsView();
+        const sessions = [...mediaSessions.entries()].map(([tabId, sess]) => ({
+          tabId,
+          frames: [...sess.frames],
+          grantedHosts: [...sess.grantedHosts],
+          lastActivityAt: sess.lastActivityAt,
+          createdAt: sess.createdAt,
+        }));
+        const offers = [...mediaOffers.entries()].map(([tabId, offer]) => ({
+          tabId,
+          host: offer.host,
+          initiatorHost: offer.initiatorHost,
+          reason: offer.reason,
+          at: offer.at,
+        }));
+        sendResponse({ ok: true, grants, sessions, offers });
+      } else if (msg.type === 'media-grants-revoke') {
+        await ensureMediaStateLoaded();
+        let result = { ok: false, reason: 'bad_request' };
+        await mediaGrantQueue(async () => {
+          if (msg.all) {
+            result = await revokeAllMediaRulesInternal('revoked');
+          } else if (msg.grantId) {
+            result = await revokeGrantByIdInternal(String(msg.grantId));
+          } else if (Number.isInteger(Number(msg.tabId))) {
+            const tabId = Number(msg.tabId);
+            mediaSessions.delete(tabId);
+            clearMediaOffer(tabId);
+            scheduleMediaSessionsSave();
+            await revokeTabFromMediaRulesInternal(tabId, 'revoked');
+            result = { ok: true };
+          }
+        });
+        sendResponse(result);
+      } else if (msg.type === 'media-grants-clear') {
+        await ensureMediaStateLoaded();
+        await mediaGrantQueue(async () => {
+          await revokeAllMediaRulesInternal('revoked');
+          mediaGrantsCache = [];
+          mediaOffers.clear();
+          scheduleMediaOffersPersist();
+          await persistMediaGrantsNow();
+        });
+        auditEvent({ category: 'grant', action: 'grants_cleared', actor: 'user' });
+        sendResponse({ ok: true });
+      } else if (msg.type === 'manual-grant') {
+        sendResponse(await handleManualGrant(msg));
+      } else if (msg.type === 'media-offer-clear') {
+        sendResponse(handleMediaOfferClear(msg));
       } else if (msg.type === 'custom-add-batch') {
         const res = await addCustomFiltersBatch({ text: msg.text, atomic: !!msg.atomic });
         sendResponse(res);
@@ -1316,6 +3370,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else if (msg.type === 'batch-progress-discard') {
         await progressStorage.clear();
         sendResponse({ ok: true });
+      } else {
+        sendResponse({ ok: false, error: 'unknown_type' });
       }
     } catch (e) {
       sendResponse({ ok: false, error: String(e) });
@@ -1326,6 +3382,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ============ Port：批量导入进度推送 ============
 chrome.runtime.onConnect.addListener((port) => {
+  // 端口同样先校验来源（纵深防御），再按名字筛；端口不存在 sender 视为非法。
+  if (!port.sender || port.sender.id !== chrome.runtime.id) {
+    try { port.disconnect(); } catch { /* ignore */ }
+    return;
+  }
   if (port.name !== 'custom-batch') return;
   let cancelled = false;
   let started = false;
@@ -1335,7 +3396,7 @@ chrome.runtime.onConnect.addListener((port) => {
   };
 
   port.onMessage.addListener((msg) => {
-    if (!msg) return;
+    if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'cancel') { cancelled = true; return; }
 
     if (msg.type === 'discard-progress') {
@@ -1343,7 +3404,27 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
 
-    if (msg.type !== 'start' || started) return;
+    if (msg.type !== 'start' || started) {
+      if (msg.type !== 'start') {
+        auditEvent({
+          category: 'boundary', action: 'port_rejected', result: 'rejected',
+          reason: 'unknown_port_type', detail: { type: auditText(msg.type, 60) },
+        });
+      }
+      return;
+    }
+
+    // 2.7-B：端口消息同样做形状校验；不合法的消息直接回错误，不进入导入流程。
+    if (typeof msg.text !== 'string' || !msg.text || msg.text.length > 2000000 ||
+        (msg.atomic !== undefined && typeof msg.atomic !== 'boolean')) {
+      post({ type: 'error', error: 'bad_message' });
+      auditEvent({
+        category: 'boundary', action: 'port_rejected', result: 'rejected',
+        reason: 'bad_message', detail: { type: 'start' },
+      });
+      return;
+    }
+
     started = true;
 
     const signal = { get cancelled() { return cancelled; } };
@@ -1376,8 +3457,90 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 // ============ 事件 ============
+let securityChangeInFlight = false;
+
+function auditListDiff(before, after) {
+  const a = Array.isArray(before) ? before : [];
+  const b = Array.isArray(after) ? after : [];
+  const beforeSet = new Set(a.map(String));
+  const afterSet = new Set(b.map(String));
+  const added = b.filter(x => !beforeSet.has(String(x))).slice(0, 20);
+  const removed = a.filter(x => !afterSet.has(String(x))).slice(0, 20);
+  return { added, removed };
+}
+
+// 换档 / 总开关走同一条通道：更新内存策略 → 收掉旧规则 → 审计；收不掉就回滚设置。
+async function handleSecurityStorageChange(prev, next) {
+  if (securityChangeInFlight) return;
+  if (prev.enabled === next.enabled && prev.level === next.level) return;
+  securityChangeInFlight = true;
+  try {
+    applySecurityState(next.enabled, next.level);
+    auditEvent({
+      category: 'policy',
+      action: 'security_config',
+      detail: { from: prev, to: { enabled: securityEnabled, level: securityLevel } },
+    });
+
+    // 总开关关掉、或者档位变化：旧规则的类型/上限/时长都不再符合策略表，一律收回。
+    await ensureMediaStateLoaded();
+    let revokeResult = { ok: true };
+    await mediaGrantQueue(async () => {
+      revokeResult = await revokeAllMediaRulesInternal('revoked');
+    });
+    if (!revokeResult || !revokeResult.ok) {
+      // 可回滚：恢复上一组设置与内存态，并留下失败审计（不静默）。
+      applySecurityState(prev.enabled, prev.level);
+      try {
+        await setInternal({
+          [SECURITY_ENABLED_KEY]: prev.enabled,
+          [SECURITY_LEVEL_KEY]: prev.level,
+        });
+      } catch (e) {
+        console.warn('[Domain Firewall] 回滚安全设置失败', e);
+      }
+      auditEvent({
+        category: 'maintenance',
+        action: 'security_rollback',
+        result: 'failed',
+        reason: (revokeResult && revokeResult.reason) || 'revoke_failed',
+        detail: { from: next, to: prev },
+      });
+      return;
+    }
+    auditEvent({
+      category: 'grant',
+      action: 'grants_cleared',
+      reason: 'security_config_changed',
+      detail: { enabled: securityEnabled, level: securityLevel },
+    });
+  } catch (e) {
+    console.error('[Domain Firewall] 应用安全策略失败', e);
+    auditEvent({
+      category: 'maintenance',
+      action: 'security_apply_failed',
+      result: 'failed',
+      reason: String(e),
+      detail: { level: next.level, enabled: next.enabled },
+    });
+  } finally {
+    securityChangeInFlight = false;
+  }
+}
+
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
+
+  // 后台自己的写入不算用户操作：按期望值配对后跳过审计，其它逻辑照旧。
+  const externalKeys = new Set();
+  for (const key of Object.keys(changes)) {
+    if (internalWrites.has(key) && internalWrites.get(key) === stableValue(changes[key].newValue)) {
+      internalWrites.delete(key);
+      continue;
+    }
+    externalKeys.add(key);
+  }
+
   if (changes.mode || changes.whitelist) applyMode();
   if (changes.budgetConfig) {
     resetBudgetLedger()
@@ -1394,6 +3557,102 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.redactUrl) {
     redactUrlEnabled = changes.redactUrl.newValue !== false;
   }
+  if (changes[STREAMING_GATE_KEY]) {
+    const nv = changes[STREAMING_GATE_KEY].newValue;
+    const wasEnabled = streamingGateEnabled !== false;
+    streamingGateEnabled = nv !== false;
+    if (!streamingGateEnabled && wasEnabled) {
+      // 开关 true -> false：立即撤销全部媒体规则，审计 active 全置 revoked。
+      mediaGrantQueue(async () => {
+        await ensureMediaStateLoaded();
+        await revokeAllMediaRulesInternal('revoked');
+        mediaOffers.clear();
+        scheduleMediaOffersPersist();
+      }).catch(e => console.error('[Domain Firewall] 关闭流媒体放行时清场失败', e));
+    }
+  }
+  if (changes[MEDIA_GRANT_TTL_KEY]) {
+    mediaTtlOverrideMs = clampMediaTtlOverride(changes[MEDIA_GRANT_TTL_KEY].newValue);
+  }
+  if (changes[MEDIA_GRANTS_KEY]) {
+    const nv = changes[MEDIA_GRANTS_KEY].newValue;
+    mediaGrantsCache = Array.isArray(nv) ? nv : [];
+  }
+  if (changes[AUDIT_KEY] && externalKeys.has(AUDIT_KEY)) {
+    const nv = changes[AUDIT_KEY].newValue;
+    auditCache = Array.isArray(nv) ? nv.filter(isAuditEvent).slice(-AUDIT_MAX_EVENTS) : [];
+    if (!auditCache.length) {
+      auditEvent({ category: 'maintenance', action: 'audit_cleared', actor: 'user' });
+    }
+  }
+
+  // 安全策略（总开关 / 档位）
+  if (changes[SECURITY_ENABLED_KEY] || changes[SECURITY_LEVEL_KEY]) {
+    const prev = { enabled: securityEnabled, level: securityLevel };
+    const next = {
+      enabled: (changes[SECURITY_ENABLED_KEY]
+        ? changes[SECURITY_ENABLED_KEY].newValue
+        : securityEnabled) !== false,
+      level: normalizeSecurityLevel(changes[SECURITY_LEVEL_KEY]
+        ? changes[SECURITY_LEVEL_KEY].newValue
+        : securityLevel),
+    };
+    handleSecurityStorageChange(prev, next).catch(e => console.error('[Domain Firewall] 安全策略变更处理失败', e));
+  }
+
+  // 策略变更审计：只记外部写入，避免后台自己修数据时刷屏。
+  if (externalKeys.has('mode')) {
+    auditEvent({ category: 'policy', action: 'mode', detail: { from: changes.mode.oldValue, to: changes.mode.newValue } });
+  }
+  if (externalKeys.has('whitelist')) {
+    auditEvent({
+      category: 'policy', action: 'whitelist',
+      detail: {
+        from: Array.isArray(changes.whitelist.oldValue) ? changes.whitelist.oldValue.length : 0,
+        to: Array.isArray(changes.whitelist.newValue) ? changes.whitelist.newValue.length : 0,
+        ...auditListDiff(changes.whitelist.oldValue, changes.whitelist.newValue),
+      },
+    });
+  }
+  if (externalKeys.has(STREAMING_GATE_KEY)) {
+    auditEvent({
+      category: 'policy', action: 'streaming_gate',
+      detail: { to: changes[STREAMING_GATE_KEY].newValue !== false },
+    });
+  }
+  if (externalKeys.has(MEDIA_GRANT_TTL_KEY)) {
+    auditEvent({
+      category: 'policy', action: 'media_ttl_override',
+      detail: { to: mediaTtlOverrideMs, level: securityLevel },
+    });
+  }
+  if (externalKeys.has('transientTtlMs')) {
+    auditEvent({
+      category: 'policy', action: 'transient_ttl',
+      detail: { to: changes.transientTtlMs.newValue },
+    });
+  }
+  if (externalKeys.has('enabledRulesets')) {
+    auditEvent({
+      category: 'policy', action: 'rulesets',
+      detail: auditListDiff(changes.enabledRulesets.oldValue, changes.enabledRulesets.newValue),
+    });
+  }
+  if (externalKeys.has('budgetConfig')) {
+    auditEvent({ category: 'policy', action: 'budget', detail: { to: changes.budgetConfig.newValue ? 'custom' : 'default' } });
+  }
+  if (externalKeys.has('advancedMode')) {
+    auditEvent({ category: 'policy', action: 'advanced_mode', detail: { to: changes.advancedMode.newValue === true } });
+  }
+  if (externalKeys.has('recordRequestBody') || externalKeys.has('redactUrl')) {
+    auditEvent({
+      category: 'policy', action: 'record_privacy',
+      detail: {
+        recordRequestBody: changes.recordRequestBody ? changes.recordRequestBody.newValue === true : undefined,
+        redactUrl: changes.redactUrl ? changes.redactUrl.newValue !== false : undefined,
+      },
+    });
+  }
 });
 
 // 顶层同步注册的唤醒源（见 ensureRecordState 的说明）。必须留在脚本顶层，不能放进任何异步回调。
@@ -1404,17 +3663,61 @@ chrome.webRequest.onBeforeRequest.addListener(
 
 // 拦截规则不再依赖活动标签页（见 CORE 一节），因此不再监听 tabs.onActivated / onUpdated。
 
+// 流媒体放行的两个唤醒源必须顶层同步注册（MV3 休眠后异步注册的监听器唤不醒 SW）。
+// onErrorOccurred 回调先做同步预筛再 await，降低每个失败请求都唤醒后台的代价。
+chrome.webRequest.onErrorOccurred.addListener((details) => {
+  if (streamingGateEnabled === false) return;
+  if (!securityEnabled) return;
+  if (!(details.tabId > 0)) return;
+  if (details.error !== 'net::ERR_BLOCKED_BY_CLIENT') return;
+  if (details.type !== 'media' && details.type !== 'xmlhttprequest' && details.type !== 'other') return;
+  if (!MEDIA_URL_RE.test(details.url)) return;
+  handleMediaGrantBlocked(details);
+}, { urls: ['<all_urls>'] });
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  // 同步先移除内存会话，再异步撤销规则（撤销走队列外，且不在 dnrQueue 内）。
+  mediaSessions.delete(tabId);
+  clearMediaOffer(tabId);
+  scheduleMediaSessionsSave();
+  mediaGrantQueue(async () => {
+    await ensureMediaStateLoaded();
+    await revokeTabFromMediaRulesInternal(tabId, 'revoked');
+  }).catch(e => console.error('[Domain Firewall] 关闭标签页后撤销媒体放行失败', e));
+});
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== SWEEP_ALARM_NAME) return;
   sweepExpiredTransientRules().catch(e => console.error('[Domain Firewall] sweep 失败', e));
+  sweepExpiredMediaGrants().catch(e => console.error('[Domain Firewall] 媒体 sweep 失败', e));
 });
 
-chrome.runtime.onInstalled.addListener(() => { ensureSweepAlarm(); applyMode(); });
-chrome.runtime.onStartup.addListener(() => { ensureSweepAlarm(); applyMode(); });
+chrome.runtime.onInstalled.addListener(() => {
+  ensureSweepAlarm();
+  applyMode();
+  validateStoredState().catch(e => console.error('[Domain Firewall] 安装后存储校验失败', e));
+  reconcileRulesAndState('installed').catch(e => console.error('[Domain Firewall] 安装后对账失败', e));
+});
+chrome.runtime.onStartup.addListener(() => {
+  ensureSweepAlarm();
+  applyMode();
+  validateStoredState().catch(e => console.error('[Domain Firewall] 启动后存储校验失败', e));
+});
 
 if (chrome.runtime.onSuspend) {
-  chrome.runtime.onSuspend.addListener(() => { flushLogs(); });
+  chrome.runtime.onSuspend.addListener(() => {
+    flushLogs();
+    flushAudit();
+    persistMediaOffersNow();
+  });
 }
 
 ensureSweepAlarm();
+ensureSecurityConfig()
+  .then(() => validateStoredState())
+  .catch(e => console.error('[Domain Firewall] 初始化安全策略/存储校验失败', e));
 applyMode().catch(e => console.error('[Domain Firewall] applyMode 失败', e));
+// 启动对账：清理上一次浏览器会话遗留的媒体规则；浏览器重启后 storage.session 已清空。
+ensureMediaStateLoaded()
+  .then(() => reconcileRulesAndState('startup'))
+  .catch(e => console.error('[Domain Firewall] 初始化流媒体状态/对账失败', e));

@@ -490,6 +490,7 @@
 
   <div class="body">
     <div id="status" class="status">加载中…</div>
+    <div id="security-summary" class="hint" style="margin:-6px 0 10px 0"></div>
 
     <div id="notice" class="notice" hidden role="alert"></div>
     <div id="host-warning" class="host-warning" hidden>
@@ -551,7 +552,28 @@
 
     <div class="divider"></div>
 
-    <button id="open-options" class="btn-block">查看日志 · 拾取记录 · 预算</button>
+        <div class="divider"></div>
+
+    <div class="section">
+      <div class="section-title">流媒体临时放行</div>
+      <div id="media-summary" class="hint">本页播放中：临时放行 0 个域名</div>
+      <button id="media-revoke" class="btn-block" disabled>立即撤销</button>
+      <div class="hint" style="margin-top:4px">仅在播放时临时放行媒体清单/分片；播放结束、关闭标签页或到期自动收回。明细见设置页。</div>
+    </div>
+
+    <div class="section" id="media-offer-section" hidden>
+      <div class="section-title">被拦的媒体域名</div>
+      <div id="media-offer" class="hint"></div>
+      <div class="add-row" style="margin-top:6px">
+        <button id="media-offer-grant" class="btn-primary" style="flex:1">临时放行 1 分钟</button>
+        <button id="media-offer-ignore">忽略</button>
+      </div>
+      <div class="hint" style="margin-top:4px">封闭档位不自动放行；手动放行只对这一个域名生效 1 分钟，暂停或关闭页面即收回。</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <button id="open-options" class="btn-block">查看日志  拾取记录  预算</button>
   </div>
 
   <script src="psl.js"></script>

@@ -8,7 +8,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
-[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Opera%20%7C%20Firefox-lightgrey.svg)](#-supported-browsers)
+[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Opera-lightgrey.svg)](#-supported-browsers)
 
 ---
 
@@ -77,8 +77,36 @@ Observes without blocking. Every persisted record is redacted before it lands on
 ### 🧩 Static filter lists + custom rule import
 Bundles EasyList and AdGuard Base as static rulesets. The options page supports **batch import of EasyList syntax**, with per-line conversion, cross-batch deduplication, budget admission, cancellation, and resume.
 
+### 🧭 Security policy: master switch + four strictness tiers (2.7)
+
+Two orthogonal controls:
+
+- **Master switch** `securityEnabled`: off = whitelist-only, no automatic grants and no manual grants.
+- **Strictness tiers** — allowed resource types, per-tab host cap, grant TTL and "pause revokes" are all driven by one policy table:
+
+| Tier | Auto grant | Hosts per tab | TTL | Resource types | Pause revokes |
+|---|---|---|---|---|---|
+| Lenient | Yes | 8 | 10 min | media + XHR + other | No |
+| Standard (default) | Yes | 5 | 5 min | media + XHR (media extensions only) | No |
+| Strict | Yes | 2 | 2 min | media only (direct media files) | Yes |
+| Closed | No | Manual only | 1 min single-use | media only | Yes |
+
+- Tier changes use one channel: apply policy → revoke old grants → audit. If revocation fails, the setting rolls back to the previous tier.
+- Strict does not auto-allow XHR, so HLS (`.m3u8` fetched via XHR) is unavailable there by design; direct `<video src="*.mp4">` still works. Use Standard/Lenient for HLS.
+- Closed exposes a manual entry in the popup for the blocked media host: one minute, one host, single use.
+
+### 🧾 Exportable audit report (2.7)
+
+Key decisions are recorded locally (ring buffer, max 500): **policy changes**, **grants/revocations**, **trust-boundary rejections/repairs**, and **automatic reconciliation**. The options page filters them and exports a **self-contained styled HTML file** (no external resources, no new permissions) with the policy table, category counts, event table and data summary. No full URLs, headers or bodies are stored.
+
+### 🛡️ Trust boundary (2.7)
+
+- Messages pass a shape whitelist: known type with bad fields → `bad_message`; unknown type → `unknown_type`; both are side-effect free and audited.
+- Storage shapes are validated at startup and on demand; malformed whitelist/picker/custom/grant/settings data is repaired.
+- Dynamic rules are reconciled with storage: orphan CUSTOM/TRANSIENT rules are removed and stale records marked, all recorded in maintenance audit events.
+
 ### 🌐 Cross-browser
-Chrome / Edge / Opera use a service worker; Firefox uses an event page. One codebase, four builds.
+Chrome / Edge / Opera use a service worker; Firefox uses an event page. One codebase supports four browsers; **this release ships only Chrome / Edge / Opera** (Firefox requires Mozilla signing, see below).
 
 ---
 
@@ -89,7 +117,9 @@ Chrome / Edge / Opera use a service worker; Firefox uses an event page. One code
 | Chrome | 121+ | Primary target, end-to-end tested |
 | Edge | 121+ | Shares the Chromium package, not manually tested |
 | Opera | 100+ | Shares the Chromium package, not manually tested |
-| Firefox | 140+ | Event page + dedicated manifest, not manually tested |
+| Firefox | 140+ | Event page + dedicated manifest, not manually tested; **not included in this release** |
+
+> **This release does not include a Firefox build**: Firefox only installs Mozilla-signed `.xpi` files (developer certificate required); unsigned packages cannot be installed normally. The Firefox source and build entry point are kept; after signing, run `node scripts/build-dist.mjs --release --with-firefox`.
 
 Why Chrome 121+: the dynamic-rule cap was raised from 5,000 (Chrome 120) to 30,000 (Chrome 121). The budget manager assumes 30k.
 
@@ -103,7 +133,7 @@ Why Chrome 121+: the dynamic-rule cap was raised from 5,000 (Chrome 120) to 30,0
 2. Extract it to a **fixed location** (don't move it — the browser reads from that folder on every launch);
 3. Chrome: open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select the `extension/` folder;
 4. Edge / Opera: same idea via `edge://extensions` / `opera://extensions`;
-5. Firefox: see the `INSTALL.txt` inside the bundle.
+5. Firefox: **not included in this release** (Mozilla signing is required); to build it yourself, see `docs/HANDOFF.txt` section 12.7.
 
 ### Option 2 — Build from source
 
@@ -116,11 +146,11 @@ mkdir filters
 curl -L -o filters/easylist.txt      https://easylist.to/easylist/easylist.txt
 curl -L -o filters/adguard-base.txt  https://filters.adtidy.org/extension/chromium/filters/2.txt
 
-# 3. Build + package
+# 3. Build + package (three browsers by default; add --with-firefox for Firefox)
 npm run release
 ```
 
-Full build details, filter-list sources, and Firefox signing steps are in [README.txt](README.txt), Part 2.
+`npm run release` produces Chrome / Edge / Opera packages only; run `node scripts/build-dist.mjs --release --with-firefox` if you have a signed Firefox build. Full build details, filter-list sources, and Firefox signing steps are in [docs/HANDOFF.txt](docs/HANDOFF.txt), Part 2.
 
 ---
 
@@ -155,10 +185,12 @@ domain-firewall/
 2. **Log loss window**: writes are batched (100 ms debounce); if the SW sleeps before flushing, up to ~50 entries may be lost.
 3. **Top-level navigation is never blocked**: by design; redirect ads are out of scope.
 4. **The two static rulesets cannot both be enabled**: combined they exceed 30,000 and the browser will reject the call.
-5. **Firefox is not manually tested**: event page + WASM converter verified only in a simulated environment.
+5. **Firefox is not manually tested, and this release does not include a Firefox build**: unsigned `.xpi` files cannot be installed in release Firefox; the event page + WASM converter were verified only in a simulated environment.
 6. **Blocked `<img>` elements get collapsed by the browser**: whitelist the domain first if you want to pick them.
+7. **Grants are policy-driven (2.7)**: host caps are 8 / 5 / 2 for Lenient / Standard / Strict; Closed never auto-grants. Strict allows only `media`, so HLS via XHR is unavailable there by design.
+8. **Pause revokes only in Strict/Closed**; Lenient/Standard keep the grant until ended, tab close, refresh, manual revoke or TTL. Auto-grant TTL is 10 / 5 / 2 minutes by tier (manual grants: one minute, single use).
 
-See [README.txt §27](README.txt) for the full list.
+See [docs/HANDOFF.txt 27](docs/HANDOFF.txt) for the full list.
 
 ---
 

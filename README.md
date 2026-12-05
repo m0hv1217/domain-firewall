@@ -7,7 +7,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
-[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Opera%20%7C%20Firefox-lightgrey.svg)](#-支持的浏览器)
+[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Opera-lightgrey.svg)](#-支持的浏览器)
 
 ---
 
@@ -76,8 +76,54 @@ Domain Firewall 反过来——它是**白名单**：
 ### 🧩 静态广告规则集 + 自定义规则导入
 内置 EasyList / AdGuard Base 两个静态规则集。设置页支持**批量导入 EasyList 语法规则**，逐行转换、跨批次去重、预算准入、可中断、可恢复。
 
-### 🌐 跨浏览器
-Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源码，四个浏览器分别打包。
+### 🧭 安全策略：总开关 + 四档严格度（2.7）
+
+两个正交控件，不互相捆绑：
+
+- **总开关** `安全策略`：关掉 = 回到“只认白名单”，不自动放行、也不提供手动放行。
+- **严格度**四档，放行的资源类型 / 每标签页域名上限 / 保留时长 / 暂停是否即收全部由同一张策略表驱动：
+
+| 档位 | 自动放行 | 每页域名上限 | 保留时长 | 放行类型 | 暂停即收 |
+|---|---|---|---|---|---|
+| 宽松 | 是 | 8 | 10 分钟 | media + XHR + other | 否 |
+| 标准（默认） | 是 | 5 | 5 分钟 | media + XHR（限媒体扩展名） | 否 |
+| 严格 | 是 | 2 | 2 分钟 | 仅 media（直接播放的媒体文件） | 是 |
+| 封闭 | 否 | 仅手动 | 手动单次 1 分钟 | 仅 media | 是 |
+
+- 换档走同一条通道：更新策略 → 收回旧放行 → 记审计；收回失败会把设置回滚到上一档，不会留下“档位变了但规则还是旧的”。
+- 严格档位不自动放行 XHR，所以 HLS（`.m3u8` 通过 XHR 取）在严格档位下不可用；直接 `<video src="*.mp4">` 仍可放行。需要看 HLS 请用标准/宽松档位。
+- 封闭档位只提供手动入口：弹窗会列出“本页被拦的媒体域名”，点一次放行 1 分钟，只对这一个域名、单次生效。
+
+### 🧾 可导出的审计报告（2.7）
+
+所有关键决策都落本地审计（最多 500 条，环形）：
+
+- **策略变更**：模式、白名单、安全档位/总开关、流媒体开关、TTL、规则集、预算、隐私开关；
+- **放行与收回**：媒体放行、手动放行、撤销、到期、失败/达上限；
+- **信任边界**：非法消息、端口消息、存储形状修复；
+- **自动对账**：启动/按需规则对账、孤儿清理、导入失败等。
+
+设置页的审计区可按类别筛选，并**导出一个自带样式的单文件 HTML**（无外链、无需新增权限）。报告包含四档策略表、按类别统计、事件表和数据摘要，不落完整 URL / 请求头 / 请求体。
+
+### 🛡️ 信任边界（2.7）
+
+- 消息先过**形状白名单**：已知 `type` 但字段形状不对 → `bad_message`，未知 `type` → `unknown_type`，都不产生存储/规则副作用，并记审计；
+- 启动与按需**校验存储形状**：白名单、拾取记录、自定义规则、媒体放行、预算、安全设置被写坏时自动修回安全形状；
+- 启动与按需**对账动态规则**：清掉没有 storage 归属的 CUSTOM / TRANSIENT 孤儿规则，并把“记录有、规则没了”的条目修正/标记，全部记入维护审计。
+
+### 🎬 流媒体临时放行（2.6，2.7 起由策略表驱动）
+
+看视频 / 听歌时，播放器要的播放清单（`.m3u8` / `.mpd`）与分片（`.ts` / `.m4s` / `.mp4` / `.m4a` / `.aac`）可以在**这一页、这次播放**内临时放行，不用把整个 CDN 加进白名单。
+
+- 只有页面真的播放（`play` / `playing`）后才建立会话；iframe 内的播放器也支持。
+- 清单 / 直接媒体先放行；分片必须命中**同一个 host 已放行的清单**，防止「放个静音音频骗整域放行」。
+- 放行的资源类型、每页域名上限、保留时长都由上方安全策略表决定；脚本、样式始终按原规则拦截。
+- 播放中每 60 秒心跳续期（保留时长更短时按 TTL/2 缩短），所以长视频/直播不会被误判为空闲。
+- 播放到末尾、关闭标签页、刷新页面、播完超过保留时长、手动撤销、关闭总开关，都会收回放行；严格/封闭档位暂停即收回。
+- popup 能看到「本页播放中：临时放行 N 个域名」；设置页能看到每条记录的域名 / 到期时间 / 原因（含手动放行）。
+
+###  跨浏览器
+Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源码支持四个浏览器；**本次发布只提供 Chrome / Edge / Opera 三个包**（Firefox 需要 Mozilla 签名，见下）。
 
 ---
 
@@ -88,7 +134,9 @@ Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源�
 | Chrome | 121+ | 主开发目标，端到端测试过 |
 | Edge | 121+ | 与 Chrome 共用同一份包，未实机测试 |
 | Opera | 100+ | 与 Chrome 共用同一份包，未实机测试 |
-| Firefox | 140+ | 使用事件页 + 独立 manifest，未实机测试 |
+| Firefox | 140+ | 使用事件页 + 独立 manifest，未实机测试；**本次发布不提供** |
+
+> **本次发布不包含 Firefox 版本**：Firefox 正式版只安装 Mozilla 签名的 `.xpi`（需要开发者证书），未签名包无法正常安装。Firefox 的源码与构建入口保留，办证后执行 `node scripts/build-dist.mjs --release --with-firefox` 即可产出。
 
 为什么 Chrome 要 121+：动态规则上限从 120 的 5,000 提升到 121 的 30,000，预算管理按 30k 计算。
 
@@ -102,7 +150,7 @@ Chrome / Edge / Opera 用 service worker，Firefox 用事件页。同一套源�
 2. 解压到固定位置（**不要移动**，浏览器会一直从这里读）；
 3. Chrome：地址栏输入 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选 `extension/` 文件夹；
 4. Edge / Opera 类似：`edge://extensions` / `opera://extensions`；
-5. Firefox：见整包内 `INSTALL.txt`（需要 Mozilla 签名的 `.xpi`，或临时载入）。
+5. Firefox：**本次发布不包含 Firefox 版本**（Firefox 需要 Mozilla 签名）；如需自行构建，见 `docs/HANDOFF.txt` 第 12.7 节。
 
 ### 方式二：从源码构建
 
@@ -115,11 +163,21 @@ mkdir filters
 curl -L -o filters/easylist.txt      https://easylist.to/easylist/easylist.txt
 curl -L -o filters/adguard-base.txt  https://filters.adtidy.org/extension/chromium/filters/2.txt
 
-# 3. 构建 + 分包
+# 3. 构建 + 分包（默认三浏览器；Firefox 需加 --with-firefox）
 npm run release
 ```
 
-详细的构建流程、过滤列表来源、Firefox 签名步骤见 [README.txt](README.txt) 第二部分。
+> `--target chromium` 只是 `chrome,edge,opera` 的别名，不会生成 `dist/chromium/`；实际构建目录只有
+> `dist/chrome|edge|opera|firefox` 四个。`npm run release` 默认只产出 Chrome / Edge / Opera 三个发布包；
+> 需要 Firefox 时执行 `node scripts/build-dist.mjs --release --with-firefox`。自动化验收用
+> `node tests/browser/run.mjs --extension dist/chrome --repeat=5`（2.7 起为 62 条：现有 49 条回归
+> + S1–S6 安全策略/审计/信任边界 13 条）。
+>
+> 本机 Chrome 158 的 `--load-extension` 命令行开关不生效；验收装置使用 CDP
+> `Extensions.loadUnpacked` 加载 `dist/chrome`，并以 `/json/list` 里出现**本扩展自己的 id**
+> 作为冒烟断言（Chrome 自带的 Hangouts / Gemini in Chrome / Google Network Speech 不算）。
+
+详细的构建流程、过滤列表来源、Firefox 签名步骤见 [docs/HANDOFF.txt](docs/HANDOFF.txt) 第二部分。
 
 ---
 
@@ -133,6 +191,7 @@ domain-firewall/
 ├── budget-manager.js      规则预算账本
 ├── psl.js                 Public Suffix List（只给 popup 用）
 ├── content.js             元素拾取 + cosmetic 注入
+├── media-observer.js      流媒体播放观察（all_frames）
 ├── popup.* / options.*    UI
 ├── scripts/               构建脚本
 ├── filters/               原始过滤列表（不提交）
@@ -154,10 +213,15 @@ domain-firewall/
 2. **日志有丢失窗口**：批量写入（100 ms debounce），SW 休眠时未 flush 的缓冲最多丢 ~50 条。
 3. **顶层导航永不拦截**：设计如此，防跳转广告不在范围内。
 4. **两个静态规则集不能同时启用**：合计超 30,000，浏览器会拒绝。
-5. **Firefox 未实机测试**：事件页 + WASM 转换器只在模拟环境验证过。
+5. **Firefox 未实机测试，且本次发布不提供 Firefox 版本**：未签名的 `.xpi` 无法在正式版安装；事件页 + WASM 转换器只在模拟环境验证过。
 6. **被 DNR 拦截的 `<img>` 会被浏览器折叠**：之后选不中，想拾取需先加白名单。
+7. **流媒体放行有意放宽 `xmlhttprequest`**：`.m3u8` 只能通过 XHR 取，否则播放不了；`<script>` / `<stylesheet>` 仍然被拦。严格档位的类型集合只有 `media`，因此 HLS 在严格档位不可用（设计如此，需要 HLS 请用标准/宽松）。
+8. **原生 `<video src="*.mp4">` 被首次拦掉后不会自己重试**：这类页面需要刷新一次；停播后保留时长到期回收最多滞后 5 分钟（后台 alarm 周期）。
+9. **暂停是否撤销取决于档位**：宽松/标准只续期不撤销；严格/封闭暂停即收回。刷新页面始终按页面卸载处理，立即撤销该标签页的临时放行（其它标签页仍持有则保留规则）。
+10. **放行有效期的语义是「停播后保留时长」**：播放中心跳续期，停播后才开始计时；到期 sweep 最多滞后 5 分钟。**播放中会持续续期、不设总时长上限**（长视频/长音频不会中途断流）；只有停播、播放到末尾、刷新页面或关闭标签页才开始计时回收。
+11. **每标签页域名上限随档位变化**：宽松 8 / 标准 5 / 严格 2；超出的媒体域名保持被拦、记录显示「达上限」，需要用户手动加入白名单。封闭档位不自动放行，只能手动放行 1 分钟。
 
-完整清单见 [README.txt 第 27 节](README.txt)。
+完整清单见 [docs/HANDOFF.txt 第 27 节](docs/HANDOFF.txt)。
 
 ---
 

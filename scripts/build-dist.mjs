@@ -3,10 +3,11 @@
 // 产物全部是纯静态文件，最终用户不需要安装 Node.js 或任何其他软件。
 //
 // 用法（项目根目录；请先 npm run build 生成 icons/ 和 rules/）：
-//   node scripts/build-dist.mjs                              四个浏览器都构建（目录 + 商店上传用 zip）
+//   node scripts/build-dist.mjs                              四个浏览器都构建（目录 + 商店上传用 zip；不生成 release/）
 //   node scripts/build-dist.mjs --target firefox             只构建某一个：chrome / edge / opera / firefox
 //   node scripts/build-dist.mjs --target chrome,edge         逗号分隔可选多个；chromium = chrome + edge + opera
-//   node scripts/build-dist.mjs --release                    在以上基础上生成 release/ 发布包（见下）
+//   node scripts/build-dist.mjs --release                    生成 release/ 发布包；默认只含 Chrome / Edge / Opera
+//   node scripts/build-dist.mjs --release --with-firefox     发布包额外包含 Firefox（未签名的 .xpi 装不上，见下）
 //   node scripts/build-dist.mjs --no-zip                     只要目录，不生成 zip
 //
 // 产物：
@@ -21,7 +22,9 @@
 // manifest.<浏览器>.json（如 manifest.edge.json）即可，会自动合并，无需改脚本。
 //
 // Firefox 的 manifest 由 manifest.firefox.json 补丁合并而成（background 改成事件页、加 gecko 设置）。
-// 如果项目根目录的 signed/ 里放了已签名的 .xpi（文件名含版本号），release 的 Firefox 整包会自动带上它。
+// 发布默认不含 Firefox：Firefox 正式版只安装 Mozilla 签名的 .xpi（需开发者证书），未签名包无法正常安装。
+// 源码与 --target firefox 的单构建入口保留；办证后执行 --release --with-firefox 即可产出。
+// 如果发布包包含 Firefox，且根目录 signed/ 里有已签名的 .xpi（文件名含版本号），整包会自动带上它。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -56,7 +59,9 @@ const doRelease = args.includes('--release');
 const shouldZip = doRelease || !args.includes('--no-zip');
 function fail(msg) { console.error('build-dist 失败：' + msg); process.exit(1); }
 
-const wanted = argVal('--target', 'all').split(',').map((s) => s.trim()).filter(Boolean);
+const withFirefox = args.includes('--with-firefox');
+const targetArg = argVal('--target', null);
+const wanted = (targetArg ?? 'all').split(',').map((s) => s.trim()).filter(Boolean);
 const TARGETS = [];
 for (const w of wanted) {
   const list = w === 'all' ? Object.keys(BROWSERS) : w === 'chromium' ? ['chrome', 'edge', 'opera'] : [w];
@@ -65,8 +70,24 @@ for (const w of wanted) {
     if (!TARGETS.includes(t)) TARGETS.push(t);
   }
 }
-if (doRelease && TARGETS.length !== Object.keys(BROWSERS).length) {
-  fail('--release 需要同时构建四个浏览器（不要和 --target 一起用）');
+// 发布护栏：本轮不对外发布未签名的 Firefox 包。
+// - --release 默认以三浏览器为基础；未给 --target 时从 all 里剔除 firefox。
+// - 显式 --target firefox（或目标含 firefox）却没给 --with-firefox  硬失败，防止误发未签名 .xpi。
+// - --with-firefox 必须真的构建 firefox；显式 --target 不含 firefox 时也硬失败，避免开关开了却没出包。
+if (doRelease) {
+  if (withFirefox) {
+    if (targetArg && !TARGETS.includes('firefox')) {
+      fail('--release --with-firefox 的目标必须包含 firefox（例如 --target chrome,firefox，或省略 --target 用默认四浏览器）');
+    }
+    if (!TARGETS.includes('firefox')) TARGETS.push('firefox');
+  } else {
+    if (targetArg && TARGETS.includes('firefox')) {
+      fail('本次发布默认不提供 Firefox 版本：Firefox 需要 Mozilla 签名的 .xpi（需开发者证书），未签名包无法正常安装。确需构建 Firefox 请显式加 --with-firefox');
+    }
+    const filtered = TARGETS.filter((x) => x !== 'firefox');
+    TARGETS.length = 0;
+    TARGETS.push(...filtered);
+  }
 }
 
 const readJson = (rel) => JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
@@ -287,7 +308,7 @@ function installText(browser, ver, ctx) {
       ...(b.startupNote ? [`  - ${b.startupNote}`] : []),
       '  - 更省事的办法：由发布者把扩展上架到商店（Chrome 网上应用店可设为“不公开”，',
       '    Edge 附加组件可设为“隐藏”，只有拿到链接的人才能安装），用户点“添加”即可，',
-      '    不需要开发者模式。详见 README.txt 第 14 节。',
+      '    不需要开发者模式。详见 docs/HANDOFF.txt 第 14 节。',
       '',
       '四、更新',
       '',
@@ -302,7 +323,7 @@ function installText(browser, ver, ctx) {
       '',
       '  点工具栏上的 Domain Firewall 图标：默认是“拦截”模式，只允许页面与它自己的站点（含子域名）',
       '  和你加入白名单的域名通信。页面显示不全时，切到“记录”模式刷新页面，在设置页的日志里找到',
-      '  被拦的域名，加入白名单，再切回“拦截”。完整说明见 README.txt 第一部分。',
+      '  被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/HANDOFF.txt 第一部分。',
       '',
     ].join('\n');
   }
@@ -351,7 +372,7 @@ function installText(browser, ver, ctx) {
     '六、使用方法',
     '',
     '  点工具栏上的 Domain Firewall 图标：默认是“拦截”模式。页面显示不全时，切到“记录”模式刷新页面，',
-    '  在设置页的日志里找到被拦的域名，加入白名单，再切回“拦截”。完整说明见 README.txt 第一部分。',
+    '  在设置页的日志里找到被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/HANDOFF.txt 第一部分。',
     '',
   ].join('\n');
 }
@@ -420,6 +441,7 @@ if (hadError) process.exit(1);
 // ---------- 发布包（release/）----------
 if (doRelease) {
   const ver = built[0].manifest.version;
+  // 先清空 release/，避免上一轮的 Firefox 包（或其它旧包）被误当成本次产物。
   fs.rmSync(RELEASE, { recursive: true, force: true });
   fs.mkdirSync(path.join(RELEASE, 'store'), { recursive: true });
   fs.mkdirSync(path.join(RELEASE, 'packages'), { recursive: true });
@@ -483,9 +505,18 @@ if (doRelease) {
     lines.push(`    整包   packages/${s.pkgName}`);
     lines.push(`    商店包 store/${s.storeName}`);
     lines.push(`    规则集 ${s.rules.map((x) => `${x.id}=${x.count}${x.enabled ? '' : '(默认关闭)'}`).join('，') || '无'}`);
-    if (s.browser === 'firefox') lines.push(`    Firefox .xpi：${s.signedXpi ? '已签名（来自 signed/）' : '未签名——正式版 Firefox 无法直接安装，需要先签名（README 第 14.4 节）'}`);
+    if (s.browser === 'firefox') lines.push(`    Firefox .xpi：${s.signedXpi ? '已签名（来自 signed/）' : '未签名——正式版 Firefox 无法直接安装，需要先签名（docs/HANDOFF.txt 第 14.4 节）'}`);
   }
   lines.push('', '需要处理的警告', ...(allWarnings.length ? allWarnings.map((w) => '  - ' + w) : ['  （无）']), '');
+  if (!TARGETS.includes('firefox')) {
+    lines.push(
+      '本次不提供 Firefox 版本',
+      '  原因：Firefox 正式版只安装 Mozilla 签名的 .xpi（需要开发者证书）；未签名的包无法正常安装。',
+      '  源码与 Firefox 构建入口保留。办证后执行下面这条命令即可额外产出 Firefox 的商店包与整包：',
+      '    node scripts/build-dist.mjs --release --with-firefox',
+      '',
+    );
+  }
   fs.writeFileSync(path.join(RELEASE, 'RELEASE.txt'), toWindowsText(lines.join('\n')));
   console.log('  SHA256SUMS.txt、RELEASE.txt');
 }

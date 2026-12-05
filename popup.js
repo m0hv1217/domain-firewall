@@ -106,6 +106,110 @@ async function refreshHostWarning() {
   if (el) el.hidden = await hasAllSitesAccess();
 }
 
+// ============ 安全策略摘要（2.7-C） ============
+async function loadSecuritySummary() {
+  const el = document.getElementById('security-summary');
+  if (!el) return;
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'security-policy' });
+    if (!res || !res.ok) throw new Error('no policy');
+    if (res.enabled === false) {
+      el.textContent = '安全策略：已关闭（只认白名单，不自动/手动放行）';
+    } else if (res.autoGrant === false) {
+      el.textContent = `安全策略：${res.label}（不自动放行，仅手动放行 1 分钟）`;
+    } else {
+      const ttl = Math.max(1, Math.round(Number(res.effectiveTtlMs || res.ttlMs || 0) / 60000));
+      el.textContent = `安全策略：${res.label} · 每页 ${res.maxHostsPerTab} 域名 / ${ttl} 分钟`;
+    }
+  } catch {
+    el.textContent = '';
+  }
+}
+
+// ============ 流媒体放行摘要 ============
+const OFFER_REASON_TEXT = Object.freeze({
+  manual_required: '封闭档位不自动放行',
+  limit_reached: '已到当前档位的域名上限',
+  failed: '放行失败',
+});
+
+async function refreshMediaSummary(tab) {
+  const summary = document.getElementById('media-summary');
+  const btn = document.getElementById('media-revoke');
+  const offerSection = document.getElementById('media-offer-section');
+  const offerText = document.getElementById('media-offer');
+  const offerBtn = document.getElementById('media-offer-grant');
+  const ignoreBtn = document.getElementById('media-offer-ignore');
+  if (!summary || !btn) return;
+
+  let gateEnabled = true;
+  let securityEnabled = true;
+  try {
+    const v = await chrome.storage.local.get({ streamingGateEnabled: true, securityEnabled: true });
+    gateEnabled = v.streamingGateEnabled !== false;
+    securityEnabled = v.securityEnabled !== false;
+  } catch { /* 忽略 */ }
+  if (offerSection) offerSection.hidden = true;
+  if (!securityEnabled) {
+    summary.textContent = '安全策略已在设置中关闭';
+    btn.disabled = true;
+    btn.onclick = null;
+    return;
+  }
+  if (!gateEnabled) {
+    summary.textContent = '流媒体临时放行已在设置中关闭';
+    btn.disabled = true;
+    btn.onclick = null;
+    return;
+  }
+
+  let grants = [];
+  let offers = [];
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'media-grants-list' });
+    if (res && Array.isArray(res.grants)) grants = res.grants;
+    if (res && Array.isArray(res.offers)) offers = res.offers;
+  } catch { /* 后台尚未就绪 */ }
+
+  const tabId = tab && Number.isInteger(tab.id) ? tab.id : null;
+  const active = tabId == null ? [] : grants.filter(g =>
+    g && g.state === 'active' && Array.isArray(g.holders) && g.holders.includes(tabId));
+  const hosts = [...new Set(active.map(g => g.host).filter(Boolean))];
+  summary.textContent = `本页播放中：临时放行 ${hosts.length} 个域名`;
+  btn.disabled = hosts.length === 0;
+  btn.onclick = hosts.length ? async () => {
+    btn.disabled = true;
+    try { await chrome.runtime.sendMessage({ type: 'media-grants-revoke', tabId }); } catch { /* 忽略 */ }
+    await refreshMediaSummary(tab);
+  } : null;
+
+  const offer = tabId == null ? null : offers.find(o => Number(o.tabId) === tabId && o && o.host);
+  if (offer && offerSection && offerText && offerBtn && ignoreBtn) {
+    offerSection.hidden = false;
+    offerText.textContent =
+      `本页要用的 ${offer.host} 被拦下了（${OFFER_REASON_TEXT[offer.reason] || offer.reason || '被拦截'}）。` +
+      '可以手动临时放行 1 分钟；只对这一个域名生效。';
+    offerBtn.disabled = false;
+    offerBtn.onclick = async () => {
+      offerBtn.disabled = true;
+      let res = null;
+      try {
+        res = await chrome.runtime.sendMessage({ type: 'manual-grant', tabId, host: offer.host });
+      } catch (e) {
+        res = { ok: false, error: String(e) };
+      }
+      if (!res || !res.ok) {
+        showNotice('临时放行失败：' + ((res && (res.error || res.reason)) || '未知错误'));
+      }
+      await refreshMediaSummary(tab);
+    };
+    ignoreBtn.onclick = async () => {
+      try { await chrome.runtime.sendMessage({ type: 'media-offer-clear', tabId }); } catch { /* 忽略 */ }
+      await refreshMediaSummary(tab);
+    };
+  }
+}
+
 // ============ 初始化 ============
 async function init() {
   const state = await getState();
@@ -143,6 +247,9 @@ async function init() {
   } else {
     setPickerEnabled(true);
   }
+
+  await refreshMediaSummary(currentTab);
+  await loadSecuritySummary();
 
   // 缺少"所有网站"访问权限时给出提示与授权入口
   await refreshHostWarning();
@@ -242,7 +349,19 @@ async function init() {
     if (changes.mode) refreshStatus(changes.mode.newValue);
     if (changes.whitelist) renderWhitelist(changes.whitelist.newValue || []);
     if (changes.advancedMode) advEl.checked = !!changes.advancedMode.newValue;
+    if (changes.mediaGrants || changes.streamingGateEnabled || changes.securityEnabled) {
+      refreshMediaSummary(currentTab);
+      loadSecuritySummary();
+    }
+    if (changes.securityLevel) loadSecuritySummary();
   });
+
+  // 封闭档位的手动入口存在 storage.session（mediaOffers），单独监听一下。
+  try {
+    chrome.storage.session.onChanged.addListener((changes) => {
+      if (changes && changes.mediaOffers) refreshMediaSummary(currentTab);
+    });
+  } catch { /* 老版本浏览器没有 storage.session */ }
 }
 
 init().catch(e => {
