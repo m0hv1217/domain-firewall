@@ -14,16 +14,20 @@
 
 ## 👥 Authors
 
-This project was built by **m0hv1217** together with **DeepSeek** and **Claude**:
+This project was built by **m0hv1217** together with **DeepSeek**, **Claude**, and **ChatGPT**:
 
 | Role | Contributors |
 |---|---|
 | Product direction, requirements, feature trade-offs | m0hv1217 |
-| Architecture, implementation, debugging | m0hv1217 × DeepSeek × Claude |
-| Documentation, test plans, cross-browser adaptation | m0hv1217 × DeepSeek × Claude |
-| Design review, edge-case discussion, known-pitfall write-ups | m0hv1217 × DeepSeek × Claude |
+| 2.7 security tiers / audit report / trust boundary implementation and release maintenance | DeepSeek (DSH Agent) |
+| Architecture, implementation, debugging | m0hv1217 × DeepSeek × Claude × ChatGPT |
+| Documentation, test plans, cross-browser adaptation | m0hv1217 × DeepSeek × Claude × ChatGPT |
+| 2.7 architecture upgrade proposal and security review | ChatGPT (GPT-6) |
+| Design review, edge-case discussion, known-pitfall write-ups | m0hv1217 × DeepSeek × Claude × ChatGPT |
 
-The project took shape over many rounds of conversation: from the original "reverse allowlist" idea, to budget management, element picking, bulk import, and cross-browser packaging. At every step m0hv1217 set the direction, and the two models proposed implementations and reviewed each other's work. The 30-plus "known pitfalls" in README.txt mostly come from real problems hit during this collaboration.
+> **2.7 version statement**: Version 2.7 was implemented and is maintained by **DeepSeek (DSH Agent)**; development participants are **m0hv1217, DeepSeek, Claude, and ChatGPT**. The architecture upgrade proposal was written by ChatGPT; the 2.7 A (audit) / B (trust boundary) / C (four strictness tiers) work was implemented by DeepSeek and verified by 62/62 real-browser checks.
+
+The project took shape over many rounds of conversation: from the original "reverse allowlist" idea, to budget management, element picking, bulk import, and cross-browser packaging. At every step m0hv1217 set the direction, and the models proposed implementations and reviewed each other's work. The 30-plus "known pitfalls" in section 27 of LLM-HANDOFF.txt mostly come from real problems hit during this collaboration.
 
 ---
 
@@ -184,7 +188,7 @@ curl -L -o filters/adguard-base.txt  https://filters.adtidy.org/extension/chromi
 npm run release
 ```
 
-For the full build process, filter list sources, and Firefox signing steps, see Part 2 of [README.txt](README.txt).
+For the full build process, filter list sources, and Firefox signing steps, see Part 2 of [docs/LLM-HANDOFF.txt](docs/LLM-HANDOFF.txt).
 
 ---
 
@@ -226,7 +230,7 @@ domain-firewall/
 8. **Pause revokes only in Strict/Closed**; Lenient/Standard keep the grant until ended, tab close, refresh, manual revoke or TTL. Auto-grant TTL is 10 / 5 / 2 minutes by tier (manual grants: one minute, single use).
 9. **Switching tiers or turning the master switch off revokes all active media grants**, which can interrupt playback. This is required for policy consistency; a failed revocation rolls the setting back.
 
-See [section 27 of README.txt](README.txt) for the full list.
+See [section 27 of docs/LLM-HANDOFF.txt](docs/LLM-HANDOFF.txt) for the full list.
 
 ---
 
@@ -234,9 +238,9 @@ See [section 27 of README.txt](README.txt) for the full list.
 
 Issues and PRs are welcome. Before submitting:
 
-1. Read [section 20 of README.txt (cross-browser compatibility design)](README.txt);
+1. Read [section 20 of docs/LLM-HANDOFF.txt (cross-browser compatibility design)](docs/LLM-HANDOFF.txt);
 2. Follow the seven rules in 20.4 (use only the Promise form of `chrome.*`, guard `importScripts` with `CAN_IMPORT_SCRIPTS`, register listeners that must wake the service worker synchronously at top level, …);
-3. After your change, run through the [verification checklist in section 29 of README.txt](README.txt).
+3. After your change, run through the [verification checklist in section 29 of docs/LLM-HANDOFF.txt](docs/LLM-HANDOFF.txt).
 
 ---
 

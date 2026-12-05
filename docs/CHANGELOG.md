@@ -20,6 +20,7 @@
 - **迁移**：首次 2.7 启动写入 `dfSchemaVersion=2.7`，删除旧的自定义 `mediaGrantTtlMs`（改由策略表），并收回 2.6 遗留的媒体规则（类型/时长与新档位不一致）；该键仅保留为 QA/调试覆盖，设置页不再暴露。
 - **UI**：options 新增安全策略卡（总开关 + 四档卡片）与审计报告卡；流媒体卡改为显示当前档位策略，不再可编辑 TTL；popup 新增策略摘要、被拦域名的手动放行入口。
 - **测试**：`tests/browser` 新增 S1.table / S1.lenient / S1.standard / S1.strict / S1.closed / S2 / S3 / S4 / S5 / S6.lenient / S6.standard / S6.strict / S6.closed 共 13 条；Chrome 158 下全量 `--repeat=5` **62/62**（现有 49 条回归 + 新增 13 条），退出码 0。审计导出实测写入 `.dsh-dev/qa/audit-report-2.7.html`。
+- **2.7 版本声明**：实现与发布维护 **DeepSeek（DSH Agent）**；开发参与 **m0hv1217、DeepSeek、Claude、ChatGPT**。架构升级建议书由 **ChatGPT（GPT-6）** 撰写，2.7 的审计 / 信任边界 / 四档严格度由 DeepSeek 落地。
 - **本次发布仍不提供 Firefox 版本**：Firefox 正式版只安装 Mozilla 签名的 `.xpi`（需开发者证书），未签名包无法安装；源码与 `--target firefox` / `--release --with-firefox` 入口保留。
 
 ## 2.6
@@ -49,7 +50,7 @@
 - **可靠性**：`releaseIdsFromPool` 失败关闭；批次恢复边界校验；CUSTOM 规则保留转换器优先级；拾取 urlFilter 加锚点。
 - **界面**：元素拾取支持匹配数量警告与二次确认；popup 全部改用页内提示；跨浏览器样式补齐。
 - **构建**：新增 `manifest.firefox.json` 与 `scripts/build-dist.mjs`；`npm run release` 生成四浏览器整包。
-- **文档**：`README.txt` 重写，加入使用、构建、交接三部分；详细文档移入 `docs/`。
+- **文档**：`docs/LLM-HANDOFF.txt` 重写，加入使用、构建、交接三部分；详细文档移入 `docs/`。
 
 ## 2.4
 
@@ -57,4 +58,4 @@
 
 ---
 
-完整说明见 [HANDOFF.txt 第 32 节](HANDOFF.txt#32-变更记录)。
+完整说明见 [LLM-HANDOFF.txt 第 32 节](LLM-HANDOFF.txt#32-变更记录)。

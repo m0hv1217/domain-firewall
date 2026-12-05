@@ -3245,7 +3245,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === 'cosmetic-get') {
         const rules = await getPickerRules();
         // 只按消息来源的站点取规则；取不到 http(s) host 时返回空规则集。
-        // 消息里的 msg.hostname 仅作旧版兼容保留，不再采信（见 docs/HANDOFF.txt 26）。
+        // 消息里的 msg.hostname 仅作旧版兼容保留，不再采信（见 docs/LLM-HANDOFF.txt 26）。
         const host = hostFromSender(sender);
         const matched = host ? rules.filter(r => r.active && hostMatches(r.hostname, host)) : [];
         sendResponse({ rules: matched });

@@ -308,7 +308,7 @@ function installText(browser, ver, ctx) {
       ...(b.startupNote ? [`  - ${b.startupNote}`] : []),
       '  - 更省事的办法：由发布者把扩展上架到商店（Chrome 网上应用店可设为“不公开”，',
       '    Edge 附加组件可设为“隐藏”，只有拿到链接的人才能安装），用户点“添加”即可，',
-      '    不需要开发者模式。详见 docs/HANDOFF.txt 第 14 节。',
+      '    不需要开发者模式。详见 docs/LLM-HANDOFF.txt 第 14 节。',
       '',
       '四、更新',
       '',
@@ -323,7 +323,7 @@ function installText(browser, ver, ctx) {
       '',
       '  点工具栏上的 Domain Firewall 图标：默认是“拦截”模式，只允许页面与它自己的站点（含子域名）',
       '  和你加入白名单的域名通信。页面显示不全时，切到“记录”模式刷新页面，在设置页的日志里找到',
-      '  被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/HANDOFF.txt 第一部分。',
+      '  被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/LLM-HANDOFF.txt 第一部分。',
       '',
     ].join('\n');
   }
@@ -372,7 +372,7 @@ function installText(browser, ver, ctx) {
     '六、使用方法',
     '',
     '  点工具栏上的 Domain Firewall 图标：默认是“拦截”模式。页面显示不全时，切到“记录”模式刷新页面，',
-    '  在设置页的日志里找到被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/HANDOFF.txt 第一部分。',
+    '  在设置页的日志里找到被拦的域名，加入白名单，再切回“拦截”。完整说明见 docs/LLM-HANDOFF.txt 第一部分。',
     '',
   ].join('\n');
 }
@@ -505,7 +505,7 @@ if (doRelease) {
     lines.push(`    整包   packages/${s.pkgName}`);
     lines.push(`    商店包 store/${s.storeName}`);
     lines.push(`    规则集 ${s.rules.map((x) => `${x.id}=${x.count}${x.enabled ? '' : '(默认关闭)'}`).join('，') || '无'}`);
-    if (s.browser === 'firefox') lines.push(`    Firefox .xpi：${s.signedXpi ? '已签名（来自 signed/）' : '未签名——正式版 Firefox 无法直接安装，需要先签名（docs/HANDOFF.txt 第 14.4 节）'}`);
+    if (s.browser === 'firefox') lines.push(`    Firefox .xpi：${s.signedXpi ? '已签名（来自 signed/）' : '未签名——正式版 Firefox 无法直接安装，需要先签名（docs/LLM-HANDOFF.txt 第 14.4 节）'}`);
   }
   lines.push('', '需要处理的警告', ...(allWarnings.length ? allWarnings.map((w) => '  - ' + w) : ['  （无）']), '');
   if (!TARGETS.includes('firefox')) {

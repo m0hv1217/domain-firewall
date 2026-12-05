@@ -14,16 +14,20 @@
 
 ## 👥 作者
 
-本项目由 **m0hv1217** 与 **DeepSeek**、**Claude** 联合完成：
+本项目由 **m0hv1217** 与 **DeepSeek**、**Claude**、**ChatGPT** 联合完成：
 
 | 角色 | 参与方 |
 |---|---|
 | 产品定位、需求定义、功能取舍 | m0hv1217 |
-| 架构设计、代码实现、问题排查 | m0hv1217 × DeepSeek × Claude |
-| 文档撰写、测试方案、跨浏览器适配 | m0hv1217 × DeepSeek × Claude |
-| 方案评审、边界情况讨论、已知坑梳理 | m0hv1217 × DeepSeek × Claude |
+| 2.7 安全策略 / 审计报告 / 信任边界实现与发布维护 | DeepSeek（DSH Agent） |
+| 架构设计、代码实现、问题排查 | m0hv1217 × DeepSeek × Claude × ChatGPT |
+| 文档撰写、测试方案、跨浏览器适配 | m0hv1217 × DeepSeek × Claude × ChatGPT |
+| 2.7 架构升级建议与安全评审 | ChatGPT（GPT-6） |
+| 方案评审、边界情况讨论、已知坑梳理 | m0hv1217 × DeepSeek × Claude × ChatGPT |
 
-整个项目是在多轮对话中逐步成型的：从最初的「反向白名单」设想，到预算管理、元素拾取、批量导入、跨浏览器打包，每一步都由 m0hv1217 提出方向、两个模型给出实现方案并相互审阅。README.txt 里那 30 多条「已知坑」，基本都来自这个协作过程里踩过的真实问题。
+> **2.7 版本声明**：2.7 版本由 **DeepSeek（DSH Agent）** 实现并维护；开发参与方为 **m0hv1217、DeepSeek、Claude、ChatGPT**。架构升级建议书由 ChatGPT 撰写，2.7 的 A（审计）/ B（信任边界）/ C（四档严格度）由 DeepSeek 落地并通过 62/62 真机验收。
+
+整个项目是在多轮对话中逐步成型的：从最初的「反向白名单」设想，到预算管理、元素拾取、批量导入、跨浏览器打包，每一步都由 m0hv1217 提出方向、多个模型给出实现方案并相互审阅。LLM-HANDOFF.txt 第 27 节里那 30 多条「已知坑」，基本都来自这个协作过程里踩过的真实问题。
 
 ---
 
@@ -185,7 +189,7 @@ sha256sum -c SHA256SUMS-v2.7.txt        # macOS: shasum -a 256 -c SHA256SUMS-v2.
 2. 解压到固定位置（**不要移动**，浏览器会一直从这里读）；
 3. Chrome：地址栏输入 `chrome://extensions` → 开启「开发者模式」→「加载已解压的扩展程序」→ 选 `extension/` 文件夹；
 4. Edge / Opera 类似：`edge://extensions` / `opera://extensions`；
-5. Firefox：**本次发布不包含 Firefox 版本**（正式版只安装 Mozilla 签名的 `.xpi`）；如需自行构建，见 `docs/HANDOFF.txt` 第 12.7 节。临时试用可在 `about:debugging` →「此 Firefox」→「临时载入附加组件」中选择 `manifest.json`，重启浏览器后失效。
+5. Firefox：**本次发布不包含 Firefox 版本**（正式版只安装 Mozilla 签名的 `.xpi`）；如需自行构建，见 `docs/LLM-HANDOFF.txt` 第 12.7 节。临时试用可在 `about:debugging` →「此 Firefox」→「临时载入附加组件」中选择 `manifest.json`，重启浏览器后失效。
 
 ### 方式二：从源码构建
 
@@ -212,7 +216,7 @@ npm run release
 > `Extensions.loadUnpacked` 加载 `dist/chrome`，并以 `/json/list` 里出现**本扩展自己的 id**
 > 作为冒烟断言（Chrome 自带的 Hangouts / Gemini in Chrome / Google Network Speech 不算）。
 
-详细的构建流程、过滤列表来源、Firefox 签名步骤见 [docs/HANDOFF.txt](docs/HANDOFF.txt) 第二部分。
+详细的构建流程、过滤列表来源、Firefox 签名步骤见 [docs/LLM-HANDOFF.txt](docs/LLM-HANDOFF.txt) 第二部分。
 
 ---
 
@@ -257,7 +261,7 @@ domain-firewall/
 10. **放行有效期的语义是「停播后保留时长」**：播放中心跳续期，停播后才开始计时；到期 sweep 最多滞后 5 分钟。**播放中会持续续期、不设总时长上限**（长视频/长音频不会中途断流）；只有停播、播放到末尾、刷新页面或关闭标签页才开始计时回收。
 11. **每标签页域名上限随档位变化**：宽松 8 / 标准 5 / 严格 2；超出的媒体域名保持被拦、记录显示「达上限」，需要用户手动加入白名单。封闭档位不自动放行，只能手动放行 1 分钟。
 
-完整清单见 [docs/HANDOFF.txt 第 27 节](docs/HANDOFF.txt)。
+完整清单见 [docs/LLM-HANDOFF.txt 第 27 节](docs/LLM-HANDOFF.txt)。
 
 ---
 
@@ -265,9 +269,9 @@ domain-firewall/
 
 欢迎 issue / PR。提交前请：
 
-1. 阅读 [README.txt 第 20 节（跨浏览器兼容设计）](README.txt)；
+1. 阅读 [docs/LLM-HANDOFF.txt 第 20 节（跨浏览器兼容设计）](docs/LLM-HANDOFF.txt)；
 2. 遵守 20.4 的七条规则（只用 `chrome.*` Promise 形式、`importScripts` 必须 `CAN_IMPORT_SCRIPTS` 保护、需要唤醒 SW 的监听器顶层同步注册……）；
-3. 改动后跑一遍 [README.txt 第 29 节验证清单](README.txt)。
+3. 改动后跑一遍 [docs/LLM-HANDOFF.txt 第 29 节验证清单](docs/LLM-HANDOFF.txt)。
 
 ---
 

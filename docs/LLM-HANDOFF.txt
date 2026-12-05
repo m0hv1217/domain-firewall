@@ -1,7 +1,8 @@
 ================================================================================
  Domain Firewall 浏览器插件
- 使用说明书 · 构建说明书 · 开发交接文档
+ 使用说明书 · 构建说明书 · LLM 开发交接文档
  版本 2.7      （manifest.json 的 version = "2.7"，package.json 的 version = "2.7.0"）
+ 2.7 维护：DeepSeek（DSH Agent） · 开发参与：m0hv1217 / DeepSeek / Claude / ChatGPT
 ================================================================================
 
 【如何阅读本文档】
@@ -10,8 +11,11 @@
 
     第一部分  使用说明书   给"使用插件的人"：怎么装、怎么用、出问题怎么办。
     第二部分  构建说明书   给"打包 / 发布插件的人"：怎么从源码构建出可安装的包。
-    第三部分  开发交接文档 给"改代码的人"（包括接手的 LLM）：契约、状态机、数据模型、
-                           跨浏览器差异、已知的坑、测试记录。
+    第三部分  LLM 开发交接文档
+                          给"改代码的人 / 接手的 LLM"：契约、状态机、数据模型、
+                          跨浏览器差异、已知的坑、测试记录。
+                          文件名从 HANDOFF.txt 改为 LLM-HANDOFF.txt，就是为了让
+                          接手维护的模型第一眼知道这第三部分是给它看的。
 
   只想马上用起来的话，先看下面的"三分钟上手"。
 
@@ -2063,7 +2067,7 @@
   72. reconcile-now 会删除“动态规则里存在、但 storage 没有任何记录引用”的 CUSTOM/TRANSIENT 规则；
       如果手工用 CDP 注入规则做实验，记得在实验后自己删，或先 resetAll（验收装置会做后者）。
   73. 消息形状白名单是失败关闭：新增消息类型/字段时必须同步更新 validateMessageShape 与
-      docs/HANDOFF.txt 26，否则会被 bad_message / unknown_type 拒绝（这是有意的）。
+      docs/LLM-HANDOFF.txt 26，否则会被 bad_message / unknown_type 拒绝（这是有意的）。
 
 
 --------------------------------------------------------------------------------
@@ -2382,7 +2386,8 @@
       启动/按需规则↔记录对账（清孤儿、修记录、记账）；
     - 迁移：dfSchemaVersion=2.7，删除旧 mediaGrantTtlMs，收回 2.6 遗留媒体规则；
     - 验收：tests/browser 新增 S1-S6（13 条），全量 62/62；
-    - 本次发布仍不提供 Firefox 版本（需 Mozilla 签名，见 12.7）。
+    - 本次发布仍不提供 Firefox 版本（需 Mozilla 签名，见 12.7）；
+    - 2.7 维护签名：DeepSeek（DSH Agent）；开发参与 m0hv1217 / DeepSeek / Claude / ChatGPT。
 
   【2.6】流媒体临时放行（Streaming Gate MVP）
     - 新增 media-observer.js（all_frames）与顶层 onErrorOccurred / tabs.onRemoved 唤醒源；
