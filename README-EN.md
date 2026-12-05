@@ -109,8 +109,19 @@ Key decisions are recorded locally (ring buffer, max 500): **policy changes**, *
 - Storage shapes are validated at startup and on demand; malformed whitelist/picker/custom/grant/settings data is repaired.
 - Dynamic rules are reconciled with storage: orphan CUSTOM/TRANSIENT rules are removed and stale records marked, all recorded in maintenance audit events.
 
+### 🎬 Streaming gate (2.6, policy-driven since 2.7)
+
+When a page actually plays video or audio, the playlist (`.m3u8` / `.mpd`) and segments (`.ts` / `.m4s` / `.mp4` / `.m4a` / `.aac`) can be temporarily allowed **for this page and this playback**, without adding the whole CDN to the allowlist.
+
+- A session is created only after real `play` / `playing` events; players inside iframes are supported.
+- Playlists and direct media files are allowed first; segments must match a host already allowed by the same session, so a muted audio element cannot trick the extension into allowing an entire domain.
+- Allowed resource types, the per-tab host cap and the TTL all come from the security policy table above; scripts and stylesheets stay blocked.
+- A 60-second heartbeat renews the grant while playing (TTL/2 when the TTL is shorter), so long videos and live streams are not treated as idle.
+- Grants are revoked on playback end, tab close, page refresh, TTL expiry, manual revoke or master-switch off. Strict/Closed also revoke on pause.
+- The popup shows "playing on this page: N hosts temporarily allowed"; the options page shows each record's host, expiry and reason (including manual grants).
+
 ### 🌐 Cross-browser
-Chrome / Edge / Opera use a service worker; Firefox uses an event page. One codebase, packaged separately per browser: the Chrome, Edge, and Opera packages have identical contents, and Firefox uses its own manifest.
+Chrome / Edge / Opera use a service worker; Firefox uses an event page. One codebase, packaged separately per browser: the Chrome, Edge, and Opera packages have identical contents, and Firefox uses its own manifest. **This release only provides Chrome / Edge / Opera packages** (Firefox needs Mozilla signing; see below).
 
 ---
 
@@ -224,11 +235,14 @@ domain-firewall/
 2. **Logs can be lost**: writes are batched (100 ms debounce), and when the service worker sleeps, up to about 50 buffered entries that were not yet flushed can be lost.
 3. **Top-level navigation is never blocked**: by design. Blocking redirect ads is out of scope.
 4. **The two static rulesets cannot be enabled together**: together they exceed 30,000 rules and the browser rejects them.
-5. **Firefox is not tested on real devices**: the event page and the WASM converter were only verified in a simulated environment.
+5. **Firefox is not tested on real devices, and this release does not include Firefox**: unsigned `.xpi` files cannot be installed in release Firefox; the event page and WASM converter were verified only in a simulated environment.
 6. **`<img>` elements blocked by DNR are collapsed by the browser**: they can no longer be selected afterwards, so add the domain to the allowlist first if you want to pick them.
-7. **Grants are policy-driven (2.7)**: host caps are 8 / 5 / 2 for Lenient / Standard / Strict; Closed never auto-grants. Strict allows only `media`, so HLS via XHR is unavailable there by design.
-8. **Pause revokes only in Strict/Closed**; Lenient/Standard keep the grant until ended, tab close, refresh, manual revoke or TTL. Auto-grant TTL is 10 / 5 / 2 minutes by tier (manual grants: one minute, single use).
-9. **Switching tiers or turning the master switch off revokes all active media grants**, which can interrupt playback. This is required for policy consistency; a failed revocation rolls the setting back.
+7. **Streaming grants intentionally include `xmlhttprequest`** in Lenient/Standard: `.m3u8` can only be fetched via XHR, otherwise playback fails; `<script>` / `<stylesheet>` stay blocked. Strict only allows `media`, so HLS is unavailable there by design; use Standard or Lenient for HLS.
+8. **A native `<video src="*.mp4">` blocked on its first request does not retry by itself**: refresh the page or let the player retry; the 2.7 `direct_media` path creates the grant. TTL sweep may lag up to 5 minutes (background alarm period).
+9. **Pause behavior depends on the tier**: Lenient/Standard only renew the grant; Strict/Closed revoke on pause. A page refresh is always treated as page unload and immediately revokes that tab's transient grants (rules held by other tabs stay).
+10. **The grant TTL means "time kept after playback stops"**: it is renewed by the heartbeat while playing and starts counting only after playback stops; sweep may lag up to 5 minutes. **Playback is renewed indefinitely with no total-duration cap** (long videos/audio must not be cut off); the countdown starts on pause/ended/refresh/tab close.
+11. **The per-tab host cap depends on the tier**: Lenient 8 / Standard 5 / Strict 2; extra media hosts stay blocked and the record shows "limit reached", so add them to the allowlist manually. Closed never auto-grants and only offers a one-minute manual grant.
+12. **Switching tiers or turning the master switch off revokes all active media grants**, which can interrupt playback. This is required for policy consistency; a failed revocation rolls the setting back.
 
 See [section 27 of docs/LLM-HANDOFF.txt](docs/LLM-HANDOFF.txt) for the full list.
 
