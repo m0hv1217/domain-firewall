@@ -143,6 +143,40 @@ Chrome / Edge / Opera 使用 service worker，Firefox 使用事件页。同一�
 
 ---
 
+## ⬇️ 下载与校验（GitHub Release）
+
+本版本（2.7）的安装包、商店上传包、源码包与 SHA-256 清单都在
+[Releases · v2.7](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.7)：
+
+| 文件 | 用途 |
+|---|---|
+| `domain-firewall-2.7-chrome-package.zip` | Chrome 整包：解压后按 `INSTALL.txt` 加载 |
+| `domain-firewall-2.7-edge-package.zip` | Edge 整包 |
+| `domain-firewall-2.7-opera-package.zip` | Opera 整包 |
+| `domain-firewall-2.7-chrome.zip` / `-edge.zip` / `-opera.zip` | 商店上传用的纯扩展包（manifest 在 zip 根目录） |
+| `domain-firewall-2.7-source.zip` | 源码包（不含 `node_modules/`、过滤列表、构建产物） |
+| `SHA256SUMS-v2.7.txt` | 以上文件的 SHA-256 清单 |
+| `RELEASE.txt` | 本次构建摘要（含 Firefox 不发布说明） |
+
+校验方法（任选其一）：
+
+```bash
+# Windows（cmd / PowerShell）
+certutil -hashfile domain-firewall-2.7-chrome-package.zip SHA256
+
+# macOS / Linux
+shasum -a 256 domain-firewall-2.7-chrome-package.zip
+
+# 下载 SHA256SUMS-v2.7.txt 后批量校验
+sha256sum -c SHA256SUMS-v2.7.txt        # macOS: shasum -a 256 -c SHA256SUMS-v2.7.txt
+```
+
+**校验值不一致的文件不要安装。** 发布页上的清单与 `SHA256SUMS-v2.7.txt` 来自同一份构建产物。
+
+> **本次发布不包含 Firefox 版本**：Firefox 正式版只安装 Mozilla 签名的 `.xpi`（需要开发者证书），未签名包无法正常安装。源码与 `--with-firefox` 构建入口保留。
+
+---
+
 ## 🚀 安装
 
 ### 方式一：加载已构建的包（推荐新手）

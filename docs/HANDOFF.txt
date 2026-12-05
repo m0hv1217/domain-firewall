@@ -1027,6 +1027,12 @@
    [ ] 11. 提交商店；如本次发布 Firefox，附上源码包与构建说明（14.4）
    [ ] 12. 打 git tag，保存本次的 release/ 整个目录（zip + SHA256SUMS.txt + RELEASE.txt）
    [ ] 13. 把 release/packages/ 里的某个整包解压，照它的 INSTALL.txt 在对应浏览器里装一遍（用户视角验收）
+   [ ] 14. 发布 GitHub Release（本次 2.7 的做法，可复用）：
+            git archive --format=zip --prefix=domain-firewall-2.7/ v2.7 \
+              -o release/domain-firewall-2.7-source.zip
+            # 对 3 个整包 + 3 个商店包 + source.zip + RELEASE.txt 生成 release/SHA256SUMS-v2.7.txt
+            # 附件清单：6 个 zip + source.zip + SHA256SUMS-v2.7.txt + RELEASE.txt
+            # Release 说明里写清：本次不提供 Firefox；校验命令与 README 一致
 
 --------------------------------------------------------------------------------
  17. 构建故障排查

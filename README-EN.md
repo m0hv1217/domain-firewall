@@ -125,6 +125,40 @@ Why Chrome 121+: the dynamic rule limit went from 5,000 in version 120 to 30,000
 
 ---
 
+## ⬇️ Download & verify (GitHub Release)
+
+All 2.7 installation packages, store packages, the source archive and the SHA-256 manifest are on
+[Releases · v2.7](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.7):
+
+| File | Purpose |
+|---|---|
+| `domain-firewall-2.7-chrome-package.zip` | Chrome bundle: extract and follow `INSTALL.txt` |
+| `domain-firewall-2.7-edge-package.zip` | Edge bundle |
+| `domain-firewall-2.7-opera-package.zip` | Opera bundle |
+| `domain-firewall-2.7-chrome.zip` / `-edge.zip` / `-opera.zip` | Pure extension packages for store upload (manifest at zip root) |
+| `domain-firewall-2.7-source.zip` | Source archive (no `node_modules/`, filter lists or build artifacts) |
+| `SHA256SUMS-v2.7.txt` | SHA-256 manifest for the files above |
+| `RELEASE.txt` | Build summary (including the Firefox-exclusion notice) |
+
+Verify before installing (any one method):
+
+```bash
+# Windows (cmd / PowerShell)
+certutil -hashfile domain-firewall-2.7-chrome-package.zip SHA256
+
+# macOS / Linux
+shasum -a 256 domain-firewall-2.7-chrome-package.zip
+
+# After downloading SHA256SUMS-v2.7.txt
+sha256sum -c SHA256SUMS-v2.7.txt        # macOS: shasum -a 256 -c SHA256SUMS-v2.7.txt
+```
+
+**Do not install a file whose checksum does not match.** The release page and `SHA256SUMS-v2.7.txt` come from the same build.
+
+> **This release does not include a Firefox build**: release Firefox only installs Mozilla-signed `.xpi` files (developer certificate required); unsigned packages cannot be installed normally. The source and `--with-firefox` build entry point are kept.
+
+---
+
 ## 🚀 Installation
 
 ### Option 1: Load a prebuilt package (recommended for beginners)
