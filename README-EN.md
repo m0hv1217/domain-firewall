@@ -71,6 +71,14 @@ Full limitations: [Usage & installation](docs/使用与安装.md) and [Release &
 
 ---
 
+## Privacy
+
+This extension does not collect, upload, sell, or share personal data. There is no telemetry, analytics, remote configuration, or remote code. Request metadata, audit records, privacy findings, and consent policies stay in local browser storage and can be cleared or exported by the user.
+
+Record mode reads host names, resource types, and whether Cookie/Authorization headers are present for local display only; it does not upload data and does not store full URLs, request bodies, or credentials. `<all_urls>` is used for reverse-allowlist decisions, `webRequest` for read-only observation, `tabs` for the current tab, `storage`/`unlimitedStorage` for settings and logs, and `alarms` for temporary-rule expiry. The Firefox package does not fetch rules or code from the network.
+
+---
+
 ## Authors
 
 Product direction, requirements, and feature trade-offs: **m0hv1217**. Implementation and maintenance: **m0hv1217** with **DeepSeek**, **Claude**, and **ChatGPT**.

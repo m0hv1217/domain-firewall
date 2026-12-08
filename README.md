@@ -73,6 +73,16 @@ npm test
 
 ---
 
+## 隐私 / Privacy
+
+本扩展不收集、不上传、不出售或共享个人数据；没有遥测、分析、远程配置或远程代码。所有网页请求元数据、审计记录、隐私发现和同意策略只保存在本机浏览器存储中，用户可清空或导出。
+
+记录模式读取请求主机名、资源类型、是否带 Cookie/Authorization 等元数据，仅用于本地展示和审计；不会上传，不保存完整 URL、请求体或凭据。`<all_urls>` 用于反向白名单判定，`webRequest` 只读观察，`tabs` 用于当前标签页，`storage`/`unlimitedStorage` 保存设置与日志，`alarms` 用于临时规则到期回收。Firefox 商店包不联网拉取规则或代码。
+
+This extension does not collect, upload, sell, or share personal data. There is no telemetry, analytics, remote configuration, or remote code. Request metadata, audit records, privacy findings, and consent policies stay in local browser storage and can be cleared or exported by the user. Record mode reads host names, resource types, and whether Cookie/Authorization headers are present for local display only; it does not upload data and does not store full URLs, request bodies, or credentials.
+
+---
+
 ## 作者
 
 产品定位、需求定义、功能取舍：**m0hv1217**。架构、实现与维护：**m0hv1217** 与 **DeepSeek**、**Claude**、**ChatGPT**。
