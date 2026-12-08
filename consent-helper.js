@@ -1,0 +1,290 @@
+// Consent Guard 内容脚本：由站点策略（observe/quarantine）或 popup 手动消息触发，
+// 只点击拒绝按钮；不自动同意，DOM 选择器来自 consent-cmp.js。
+// 点击后会等待 CMP 横幅消失，再把 confirmed / unconfirmed 上报给后台。
+(function () {
+  'use strict';
+  if (window.__dfConsentHelperLoaded) return;
+  window.__dfConsentHelperLoaded = true;
+
+  const VERIFY_TIMEOUT_MS = 2500;
+  const VERIFY_POLL_MS = 200;
+  const RETRY_COOLDOWN_MS = 1000;
+  const MAX_OBSERVE_ATTEMPTS = 2;
+
+  function attemptState() {
+    if (!window.__dfConsentAttempt || typeof window.__dfConsentAttempt !== 'object') {
+      window.__dfConsentAttempt = {
+        count: 0,
+        state: 'idle',
+        evidence: null,
+        lastAt: 0,
+        sessionId: null,
+        clickedText: '',
+      };
+    }
+    return window.__dfConsentAttempt;
+  }
+
+  function sendMessage(msg) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (res) => {
+          void chrome.runtime.lastError;
+          resolve(res || null);
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function allRoots(root, out = []) {
+    out.push(root);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let n;
+    while ((n = walker.nextNode())) {
+      if (n.shadowRoot) allRoots(n.shadowRoot, out);
+    }
+    return out;
+  }
+
+  function parentOrHost(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    try {
+      const root = node.getRootNode && node.getRootNode();
+      return root && root.host ? root.host : null;
+    } catch { return null; }
+  }
+
+  // 只把“像同意横幅”的通用按钮当候选：dialog / aria-modal，或 class/id 含
+  // cookie|consent|gdpr|cmp|privacy。fixed/sticky 本身不算——普通吸顶导航也可能固定定位。
+  function inConsentSurface(el) {
+    let node = el;
+    while (node) {
+      if (node.nodeType === 1) {
+        try {
+          if (node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true') return true;
+          const token = ((node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')).toLowerCase();
+          if (/(cookie|consent|gdpr|cmp|privacy)/.test(token)) return true;
+        } catch { /* ignore */ }
+      }
+      node = parentOrHost(node);
+    }
+    return false;
+  }
+
+  function candidates() {
+    const out = [];
+    const roots = allRoots(document);
+    for (const root of roots) {
+      for (const sel of Object.values((window.ConsentCmp && ConsentCmp.CMP_SELECTORS) || {})) {
+        for (const s of sel) {
+          try {
+            root.querySelectorAll(s).forEach(el => {
+              out.push(el);
+              // 已知 CMP 容器里的按钮/链接也作为候选（容器本身可能是 banner 而不是按钮）。
+              try { el.querySelectorAll('button, [role="button"], a').forEach(x => out.push(x)); } catch { /* ignore */ }
+            });
+          } catch { /* ignore */ }
+        }
+      }
+      // 通用回退只收 button / role=button，且必须在疑似同意横幅内；不扫普通链接。
+      try {
+        root.querySelectorAll('button, [role="button"]').forEach(el => {
+          if (inConsentSurface(el)) out.push(el);
+        });
+      } catch { /* ignore */ }
+    }
+    return [...new Set(out)];
+  }
+
+  function visible(el) {
+    try {
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    } catch { return false; }
+  }
+
+  function textOf(el) {
+    return (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+  }
+
+  function findReject(list) {
+    for (const el of list) {
+      if (!visible(el)) continue;
+      const text = textOf(el);
+      if (ConsentCmp.classifyText(text) === 'reject') return { el, text };
+    }
+    return null;
+  }
+
+  function findPreferences(list) {
+    for (const el of list) {
+      if (!visible(el)) continue;
+      const text = textOf(el);
+      if (ConsentCmp.isPreferencesText && ConsentCmp.isPreferencesText(text)) return { el, text };
+    }
+    return null;
+  }
+
+  function anyCmpBannerVisible() {
+    const groups = (window.ConsentCmp && ConsentCmp.CMP_SELECTORS) || {};
+    const roots = allRoots(document);
+    for (const root of roots) {
+      for (const sel of Object.values(groups)) {
+        for (const s of sel) {
+          try {
+            for (const el of root.querySelectorAll(s)) {
+              if (visible(el)) return true;
+            }
+          } catch { /* ignore */ }
+        }
+      }
+    }
+    return false;
+  }
+
+  async function verifyAcceptance(clickedEl) {
+    const deadline = Date.now() + VERIFY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const gone = !clickedEl || !clickedEl.isConnected || !visible(clickedEl);
+      if (gone && !anyCmpBannerVisible()) {
+        return { state: 'confirmed', evidence: 'banner_hidden' };
+      }
+      await sleep(VERIFY_POLL_MS);
+    }
+    return { state: 'unconfirmed', evidence: 'timeout' };
+  }
+
+  async function reject(options = {}) {
+    const st = attemptState();
+    if (st.state === 'confirmed') {
+      return { ok: false, error: 'already_confirmed', state: 'confirmed', sessionId: st.sessionId };
+    }
+    if (st.state === 'verifying') {
+      return { ok: false, error: 'already_verifying', state: 'verifying', sessionId: st.sessionId };
+    }
+    if (st.state === 'unconfirmed') {
+      if (options.allowRetry !== true) {
+        return { ok: false, error: 'unconfirmed', state: 'unconfirmed', evidence: st.evidence, sessionId: st.sessionId };
+      }
+      if (st.count >= MAX_OBSERVE_ATTEMPTS) {
+        return { ok: false, error: 'attempt_limit', state: 'unconfirmed', evidence: st.evidence, sessionId: st.sessionId };
+      }
+      if (Date.now() - st.lastAt < RETRY_COOLDOWN_MS) {
+        return { ok: false, error: 'retry_cooldown', state: 'unconfirmed', evidence: st.evidence, sessionId: st.sessionId };
+      }
+    }
+    if (!window.ConsentCmp || typeof ConsentCmp.classifyText !== 'function') {
+      return { ok: false, error: 'cmp_module_missing' };
+    }
+    let list = candidates();
+    let hit = findReject(list);
+    let openedPreferences = 0;
+    // 部分 CMP 把拒绝放在 “Options / More options” 二级页；
+    // 点击设置本身不代表同意，进去后再找拒绝按钮。
+    for (let i = 0; !hit && i < 2; i++) {
+      const prefs = findPreferences(list);
+      if (!prefs) break;
+      prefs.el.click();
+      openedPreferences++;
+      await sleep(700);
+      list = candidates();
+      hit = findReject(list);
+    }
+    if (!hit) {
+      return { ok: false, error: 'reject_button_not_found', candidates: list.length, openedPreferences, state: st.state };
+    }
+    try {
+      hit.el.click();
+    } catch (e) {
+      return { ok: false, error: 'click_failed: ' + String(e).slice(0, 120), state: st.state };
+    }
+    st.count += 1;
+    st.state = 'verifying';
+    st.evidence = null;
+    st.lastAt = Date.now();
+    st.sessionId = null;
+    st.clickedText = hit.text.slice(0, 120);
+
+    const start = await sendMessage({ type: 'consent-session-start', attempt: st.count });
+    const session = start && start.ok && start.session ? start.session : null;
+    if (!session) {
+      st.state = 'unobserved';
+      st.evidence = start && start.error ? String(start.error).slice(0, 40) : 'no_session';
+      return {
+        ok: true, clicked: true, confirmed: null, state: 'unobserved',
+        evidence: st.evidence, sessionId: null, attempt: st.count,
+        candidates: list.length, openedPreferences,
+      };
+    }
+    st.sessionId = session.id;
+
+    const verdict = await verifyAcceptance(hit.el);
+    st.state = verdict.state;
+    st.evidence = verdict.evidence;
+    const verify = await sendMessage({
+      type: 'consent-session-verify',
+      id: session.id,
+      state: verdict.state,
+      evidence: verdict.evidence,
+      attempt: st.count,
+    });
+    return {
+      ok: true, clicked: true, confirmed: verdict.state === 'confirmed',
+      state: verdict.state, evidence: verdict.evidence,
+      sessionId: session.id, attempt: st.count,
+      candidates: list.length, openedPreferences,
+      verified: !!(verify && verify.ok),
+    };
+  }
+
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+  function isTopFrame() {
+    try { return window.top === window; } catch { return false; }
+  }
+  function policyGet() {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'consent-policy-get' }, (res) => {
+          void chrome.runtime.lastError;
+          resolve(res || null);
+        });
+      } catch { resolve(null); }
+    });
+  }
+
+  // 仅当站点策略被显式设为 observe / quarantine 时自动尝试点击拒绝。
+  // ask / allow / 未启用一律不动；永远不点同意。
+  async function autoRun() {
+    if (!isTopFrame()) return;
+    const p = await policyGet();
+    if (!p || !p.ok || !p.enabled) return;
+    if (p.mode !== 'observe' && p.mode !== 'quarantine') return;
+    for (const delay of [300, 1200, 3000, 6000, 10000]) {
+      await sleep(delay);
+      const st = attemptState();
+      if (st.state === 'confirmed' || st.state === 'unobserved') return;
+      const res = await reject({ allowRetry: p.mode === 'observe' });
+      if (res.state === 'confirmed') return;
+      if (res.state === 'unconfirmed' && p.mode !== 'observe') return;
+      if (res.error === 'attempt_limit' || res.error === 'already_confirmed') return;
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { autoRun().catch(() => {}); }, { once: true });
+  } else {
+    autoRun().catch(() => {});
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || msg.type !== 'consent-reject') return;
+    reject()
+      .then((res) => sendResponse(res))
+      .catch((e) => sendResponse({ ok: false, error: String(e).slice(0, 300) }));
+    return true;
+  });
+})();
