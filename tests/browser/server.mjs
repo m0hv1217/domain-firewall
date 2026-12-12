@@ -1,8 +1,13 @@
-// Domain Firewall 2.8.1  浏览器验收用本地 HTTP 服务
+// Domain Firewall 2.8.3  浏览器验收用本地 HTTP 服务
 // 单进程按 Host 头区分 page.test / frame.test / cdn*.test；只监听 127.0.0.1。
 // 这个文件不会进成品包（scripts/build-dist.mjs 的 FORBIDDEN 会拒绝 tests/）。
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const TEST_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')).version;
 
 export const PORT = Number(process.env.DF_TEST_PORT || 18080);
 
@@ -60,7 +65,7 @@ function pageHtml(scenario, host) {
   const s = JSON.stringify(scenario);
   return `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>DF 2.8.1 test  ${scenario}</title></head>
+<head><meta charset="utf-8"><title>DF ${TEST_VERSION} test  ${scenario}</title></head>
 <body>
 <h1>Domain Firewall test: ${scenario}</h1>
 <div id="hide-me">hide me</div>

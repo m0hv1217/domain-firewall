@@ -71,6 +71,7 @@ const MEDIA_REASON_TEXT = Object.freeze({
 });
 
 const BATCH_PROGRESS_KEY = 'batch-progress';
+const CORE_STATUS_KEY = 'coreRuleStatus';
 
 // ============================================================================
 // 工具函数
@@ -133,6 +134,54 @@ async function loadSecurity() {
   securityInfo = info;
   renderSecurity();
   renderSecurityPolicySummary();
+}
+
+function renderWhitelistReadonly(list) {
+  const box = document.getElementById('whitelist-readonly');
+  if (!box) return;
+  box.replaceChildren();
+  if (!Array.isArray(list) || list.length === 0) {
+    box.textContent = '暂无白名单';
+    return;
+  }
+  const ul = document.createElement('ul');
+  ul.style.margin = '6px 0 0';
+  ul.style.paddingLeft = '20px';
+  for (const entry of list) {
+    const li = document.createElement('li');
+    li.className = 'mono';
+    li.textContent = String(entry);
+    ul.appendChild(li);
+  }
+  box.appendChild(ul);
+}
+
+async function loadWhitelistReadonly() {
+  const v = await chrome.storage.local.get({ whitelist: [] });
+  renderWhitelistReadonly(Array.isArray(v.whitelist) ? v.whitelist : []);
+}
+
+function coreRuleStatusText(st) {
+  if (!st || st.ok !== false) return '';
+  const attempts = Number.isInteger(st.attempts) ? st.attempts : 0;
+  const max = Number.isInteger(st.maxAttempts) ? st.maxAttempts : 5;
+  if (st.state === 'exhausted' || attempts >= max) return '拦截规则未能生效，请重建规则';
+  return `拦截规则写入失败，正在重试（第 ${attempts}/${max} 次）`;
+}
+
+async function loadCoreRuleStatus() {
+  const el = document.getElementById('core-rule-status');
+  if (!el) return;
+  let st = null;
+  try {
+    const r = await chrome.storage.session.get({ [CORE_STATUS_KEY]: null });
+    st = r ? r[CORE_STATUS_KEY] : null;
+  } catch { /* 老版本浏览器没有 storage.session */ }
+  const text = coreRuleStatusText(st);
+  el.textContent = text;
+  el.className = 'msg' + (st && st.state === 'exhausted' ? ' error' : '');
+  el.style.display = text ? 'block' : 'none';
+  el.title = st && st.reason ? String(st.reason) : '';
 }
 
 function levelCardHtml(level) {
@@ -1215,6 +1264,9 @@ function bindStorageListeners() {
       allLogs = changes.logs.newValue || [];
       scheduleRender();
     }
+    if (changes.whitelist) {
+      renderWhitelistReadonly(Array.isArray(changes.whitelist.newValue) ? changes.whitelist.newValue : []);
+    }
     if (changes.pickerRules) {
       pickerRules = changes.pickerRules.newValue || [];
       renderPicker();
@@ -1258,7 +1310,9 @@ function bindStorageListeners() {
   // 进行中的会话只写 storage.session；变化时刷新报告表，让新会话/观察计数实时出现。
   try {
     chrome.storage.session.onChanged.addListener((changes) => {
-      if (!changes || !changes.consentActiveSessions) return;
+      if (!changes) return;
+      if (changes[CORE_STATUS_KEY]) loadCoreRuleStatus();
+      if (!changes.consentActiveSessions) return;
       if (consentRefreshTimer) clearTimeout(consentRefreshTimer);
       consentRefreshTimer = setTimeout(() => {
         consentRefreshTimer = null;
@@ -1564,7 +1618,10 @@ function renderConsentSessions() {
     const rejectState = s.rejectState || '';
     const rejectCls = rejectState === 'confirmed' ? 'on' : (rejectState === 'unconfirmed' || rejectState === 'unobserved' ? 'off' : '');
     const rejectTitle = s.rejectEvidence ? ` title="${esc(s.rejectEvidence)}"` : '';
-    const reject = `<span class="badge ${rejectCls}"${rejectTitle}>${esc(consentRejectLabel(s))}</span>`;
+    const rejectEvidence = s.rejectEvidence
+      ? `<div class="cell-scroll muted" style="max-height:4.5em;margin-top:4px">${esc(s.rejectEvidence)}</div>`
+      : '';
+    const reject = `<span class="badge ${rejectCls}"${rejectTitle}>${esc(consentRejectLabel(s))}</span>${rejectEvidence}`;
     return `<tr>
       <td class="mono"><div class="cell-scroll">${esc(s.pageHost || '-')}</div></td>
       <td>${esc(consentModeLabel(s.mode))}</td>
@@ -1585,6 +1642,199 @@ function renderConsentSessions() {
       await refreshConsentSessions();
     };
   });
+}
+
+// ============================================================================
+// 站点策略导入 / 导出（2.8.4）
+// ============================================================================
+// 导出格式：{ schemaVersion, exportedAt, policies:[{host, mode, includeSubdomains, ttlMs, updatedAt}] }
+// 导入纪律：先全量校验，再一次性写存储。只要一条都不合法就完全不动 storage（存储字节保持不变）。
+const CONSENT_POLICY_SCHEMA_VERSION = 1;
+const CONSENT_POLICY_IMPORT_MAX = 200;
+
+function buildConsentPolicyExport() {
+  const list = Array.isArray(consentPoliciesState) ? consentPoliciesState : [];
+  return {
+    schemaVersion: CONSENT_POLICY_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    policies: [...list]
+      .sort((a, b) => String(a.host || '').localeCompare(String(b.host || '')))
+      .map((p) => {
+        const out = {
+          host: p.host,
+          mode: p.mode,
+          includeSubdomains: p.includeSubdomains === true,
+          updatedAt: Number.isFinite(Number(p.updatedAt)) ? Number(p.updatedAt) : 0,
+        };
+        const ttl = Number(p.ttlMs);
+        if (Number.isFinite(ttl) && ttl > 0) out.ttlMs = ttl;
+        return out;
+      }),
+  };
+}
+// 供真机验收直接检查同一份导出内容（下载按钮也用这个函数）。
+window.__dfBuildConsentPolicyExport = buildConsentPolicyExport;
+
+// 逐条严格校验：坏 host / 未知 mode / TTL 越界都必须"拒绝这一条"，
+// 不能像 sanitizePolicy 那样把越界值夹紧后照单放行。
+function validateImportedConsentPolicy(raw, api) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'bad_item' };
+  const host = api.normalizeHost(raw.host);
+  if (!host) return { ok: false, reason: 'bad_host' };
+  if (typeof raw.mode !== 'string' || !api.MODES.includes(raw.mode)) return { ok: false, reason: 'bad_mode' };
+  let ttlMs;
+  if (raw.ttlMs !== undefined && raw.ttlMs !== null) {
+    const ttl = Number(raw.ttlMs);
+    if (!Number.isFinite(ttl) || ttl < api.TTL_MIN_MS || ttl > api.TTL_MAX_MS) {
+      return { ok: false, reason: 'bad_ttl' };
+    }
+    ttlMs = ttl;
+  }
+  let updatedAt;
+  if (raw.updatedAt !== undefined && raw.updatedAt !== null) {
+    if (!Number.isFinite(Number(raw.updatedAt)) || Number(raw.updatedAt) < 0) {
+      return { ok: false, reason: 'bad_updated_at' };
+    }
+    updatedAt = Number(raw.updatedAt);
+  }
+  return {
+    ok: true,
+    policy: { host, mode: raw.mode, includeSubdomains: raw.includeSubdomains === true, ttlMs, updatedAt },
+  };
+}
+
+// 返回 { ok, error?, imported, rejected, total, reasons }。
+async function importConsentPoliciesFromJson(text) {
+  const api = consentApi();
+  if (!api) return { ok: false, error: 'no_policy_api', imported: 0, rejected: 0 };
+  let parsed = null;
+  try { parsed = JSON.parse(String(text == null ? '' : text)); }
+  catch { return { ok: false, error: 'bad_json', imported: 0, rejected: 0 }; }
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : (parsed && typeof parsed === 'object' && Array.isArray(parsed.policies) ? parsed.policies : null);
+  if (!rawList) return { ok: false, error: 'bad_shape', imported: 0, rejected: 0 };
+  if (rawList.length > CONSENT_POLICY_IMPORT_MAX) {
+    return { ok: false, error: 'too_many', imported: 0, rejected: 0, count: rawList.length };
+  }
+  const valid = [];
+  const reasons = {};
+  let rejected = 0;
+  for (const raw of rawList) {
+    const v = validateImportedConsentPolicy(raw, api);
+    if (!v.ok) {
+      rejected++;
+      reasons[v.reason] = (reasons[v.reason] || 0) + 1;
+      continue;
+    }
+    valid.push(v.policy);
+  }
+  if (!valid.length) {
+    return { ok: false, error: rejected ? 'all_rejected' : 'empty', imported: 0, rejected, reasons };
+  }
+  // 合并：同 host 覆盖、其余保留。先在内存里合完，超上限就整体拒绝，一条都不写。
+  let merged = Array.isArray(consentPoliciesState) ? [...consentPoliciesState] : [];
+  for (const p of valid) {
+    merged = api.upsertPolicy(merged, p);
+    // 保留文件里的 updatedAt，让"导出 -> 导入"可以逐字段复现；文件里没有才用导入时刻。
+    if (Number.isFinite(p.updatedAt)) {
+      const idx = merged.findIndex((x) => x && x.host === p.host);
+      if (idx >= 0) merged[idx] = { ...merged[idx], updatedAt: p.updatedAt };
+    }
+  }
+  if (merged.length > CONSENT_POLICY_IMPORT_MAX) {
+    return { ok: false, error: 'merge_exceeds_limit', imported: 0, rejected, total: merged.length };
+  }
+  const validated = api.validatePolicies(merged);
+  if (!validated.ok) {
+    return { ok: false, error: 'invalid_merge', imported: 0, rejected, errors: validated.errors.slice(0, 3) };
+  }
+  await chrome.storage.local.set({ consentSitePolicies: validated.policies });
+  consentPoliciesState = validated.policies;
+  renderConsentPolicies();
+  return { ok: true, imported: valid.length, rejected, total: validated.policies.length, reasons };
+}
+window.__dfImportConsentPolicies = importConsentPoliciesFromJson;
+
+const CONSENT_IO_ERROR_TEXT = {
+  bad_json: '不是合法 JSON',
+  bad_shape: '结构不对：需要 {"policies":[...]} 或纯数组',
+  too_many: '条数超过上限 200，已整体拒绝',
+  all_rejected: '没有一条通过校验，存储未改动',
+  empty: '文件里没有策略条目',
+  merge_exceeds_limit: '合并后超过 200 条上限，已整体拒绝（存储未改动）',
+  invalid_merge: '合并结果未通过校验，存储未改动',
+  no_policy_api: '策略模块未加载',
+};
+
+// 统一提示：成功显示"N 条已导入 / M 条被拒"，失败给出明确原因。
+function reportConsentIo(result) {
+  const el = document.getElementById('consent-io-msg');
+  let text = '';
+  let kind = '';
+  if (result && result.ok) {
+    text = `${result.imported} 条已导入` + (result.rejected ? ` / ${result.rejected} 条被拒` : '');
+    if (result.rejected) {
+      const why = Object.entries(result.reasons || {})
+        .map(([k, v]) => `${k}${v}`).join('、');
+      if (why) text += `（${why}）`;
+    }
+    text += `；当前共 ${result.total} 条`;
+    kind = 'ok';
+  } else {
+    const base = CONSENT_IO_ERROR_TEXT[result && result.error] || ('导入失败：' + ((result && result.error) || '未知错误'));
+    text = base + (result && result.rejected ? `（${result.rejected} 条被拒）` : '');
+    kind = 'error';
+  }
+  if (el) { el.textContent = text; el.className = 'msg' + (kind ? ' ' + kind : ''); }
+  setConsentStatus(text, kind);
+  return text;
+}
+
+async function exportConsentPoliciesJson() {
+  const btn = document.getElementById('consent-export-json');
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '生成中'; }
+  try {
+    const payload = buildConsentPolicyExport();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `domain-firewall-consent-policies-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    const msg = `已导出 ${payload.policies.length} 条策略`;
+    const el = document.getElementById('consent-io-msg');
+    if (el) { el.textContent = msg; el.className = 'msg ok'; }
+    setConsentStatus(msg, 'ok');
+    if (btn) { btn.textContent = '已导出'; setTimeout(() => { btn.textContent = old; }, 1500); }
+    return payload;
+  } catch (e) {
+    const msg = '导出失败：' + (e && e.message ? e.message : String(e));
+    const el = document.getElementById('consent-io-msg');
+    if (el) { el.textContent = msg; el.className = 'msg error'; }
+    setConsentStatus(msg, 'error');
+    if (btn) { btn.textContent = old; }
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function importConsentPoliciesText(text) {
+  const result = await importConsentPoliciesFromJson(text);
+  reportConsentIo(result);
+  if (result && result.ok) await refreshConsentSessions();
+  return result;
+}
+
+async function importConsentPoliciesFile(file) {
+  if (!file) return { ok: false, error: 'no_file', imported: 0, rejected: 0 };
+  let text = '';
+  try { text = await file.text(); }
+  catch (e) { return { ok: false, error: 'read_failed', imported: 0, rejected: 0 }; }
+  return importConsentPoliciesText(text);
 }
 
 async function exportConsentHtml() {
@@ -1696,6 +1946,50 @@ function bindConsentEvents() {
   if (refreshBtn) refreshBtn.onclick = refreshConsentSessions;
   const exportBtn = document.getElementById('consent-export');
   if (exportBtn) exportBtn.onclick = exportConsentHtml;
+
+  // ---- 2.8.4：站点策略 JSON 导出 / 导入 ----
+  const exportJsonBtn = document.getElementById('consent-export-json');
+  if (exportJsonBtn) exportJsonBtn.onclick = exportConsentPoliciesJson;
+  const importPanel = document.getElementById('consent-import-panel');
+  const importFileEl = document.getElementById('consent-import-file');
+  const importTextEl = document.getElementById('consent-import-text');
+  const showImportPanel = (show) => {
+    if (importPanel) importPanel.hidden = !show;
+    if (show && importTextEl) setTimeout(() => importTextEl.focus(), 0);
+  };
+  const pickBtn = document.getElementById('consent-import-pick');
+  if (pickBtn && importFileEl) {
+    pickBtn.onclick = () => {
+      showImportPanel(true);
+      // 只有在有用户手势时才允许点原生文件选择框；headless 验收直接走 DOM.setFileInputFiles。
+      try { importFileEl.click(); } catch { /* 忽略：退化为文本框 */ }
+    };
+  }
+  if (importFileEl) {
+    importFileEl.onchange = async () => {
+      const file = importFileEl.files && importFileEl.files[0] ? importFileEl.files[0] : null;
+      const result = await importConsentPoliciesFile(file);
+      importFileEl.value = '';
+      return result;
+    };
+  }
+  const toggleTextBtn = document.getElementById('consent-import-text-toggle');
+  if (toggleTextBtn) toggleTextBtn.onclick = () => showImportPanel(importPanel ? importPanel.hidden : true);
+  const applyBtn = document.getElementById('consent-import-apply');
+  if (applyBtn) {
+    applyBtn.onclick = async () => {
+      if (!importTextEl) return;
+      const text = importTextEl.value;
+      if (!text.trim()) { setConsentStatus('请先粘贴策略 JSON', 'error'); return; }
+      const result = await importConsentPoliciesText(text);
+      if (result && result.ok) { importTextEl.value = ''; showImportPanel(false); }
+    };
+  }
+  const cancelBtn = document.getElementById('consent-import-cancel');
+  if (cancelBtn) cancelBtn.onclick = () => {
+    if (importTextEl) importTextEl.value = '';
+    showImportPanel(false);
+  };
   const clearBtn = document.getElementById('consent-clear-history');
   if (clearBtn) {
     clearBtn.onclick = async () => {
@@ -1723,6 +2017,8 @@ async function init() {
     loadRulesets(),
     loadCustomData(),
     loadSecurity(),
+    loadWhitelistReadonly(),
+    loadCoreRuleStatus(),
     loadStreamingGateConfig(),
     loadMediaGrants(),
     loadAudit(),

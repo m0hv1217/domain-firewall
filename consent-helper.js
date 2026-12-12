@@ -11,6 +11,18 @@
   const RETRY_COOLDOWN_MS = 1000;
   const MAX_OBSERVE_ATTEMPTS = 2;
 
+  // Firefox 的内容脚本沙箱里 globalThis !== window；consent-cmp.js 把 API 挂在
+  // globalThis 上，旧代码却只查 window，导致火狐上永远报 cmp_module_missing。
+  // 先取词法全局（Chrome/Firefox 通用），再回退到 globalThis / window。
+  function cmpApi() {
+    try {
+      if (typeof ConsentCmp !== 'undefined' && ConsentCmp) return ConsentCmp;
+      if (typeof globalThis !== 'undefined' && globalThis.ConsentCmp) return globalThis.ConsentCmp;
+      if (typeof window !== 'undefined' && window.ConsentCmp) return window.ConsentCmp;
+    } catch { /* ignore */ }
+    return null;
+  }
+
   function attemptState() {
     if (!window.__dfConsentAttempt || typeof window.__dfConsentAttempt !== 'object') {
       window.__dfConsentAttempt = {
@@ -92,8 +104,9 @@
   function candidates() {
     const out = [];
     const roots = allRoots(document);
+    const cmp = cmpApi();
     for (const root of roots) {
-      for (const sel of Object.values((window.ConsentCmp && ConsentCmp.CMP_SELECTORS) || {})) {
+      for (const sel of Object.values((cmp && cmp.CMP_SELECTORS) || {})) {
         for (const s of sel) {
           try {
             root.querySelectorAll(s).forEach(el => {
@@ -127,25 +140,30 @@
   }
 
   function findReject(list) {
+    const cmp = cmpApi();
+    if (!cmp || typeof cmp.classifyText !== 'function') return null;
     for (const el of list) {
       if (!visible(el)) continue;
       const text = textOf(el);
-      if (ConsentCmp.classifyText(text) === 'reject') return { el, text };
+      if (cmp.classifyText(text) === 'reject') return { el, text };
     }
     return null;
   }
 
   function findPreferences(list) {
+    const cmp = cmpApi();
+    if (!cmp || typeof cmp.isPreferencesText !== 'function') return null;
     for (const el of list) {
       if (!visible(el)) continue;
       const text = textOf(el);
-      if (ConsentCmp.isPreferencesText && ConsentCmp.isPreferencesText(text)) return { el, text };
+      if (cmp.isPreferencesText(text)) return { el, text };
     }
     return null;
   }
 
   function anyCmpBannerVisible() {
-    const groups = (window.ConsentCmp && ConsentCmp.CMP_SELECTORS) || {};
+    const cmp = cmpApi();
+    const groups = (cmp && cmp.CMP_SELECTORS) || {};
     const roots = allRoots(document);
     for (const root of roots) {
       for (const sel of Object.values(groups)) {
@@ -195,7 +213,8 @@
         return { ok: false, error: 'retry_cooldown', state: 'unconfirmed', evidence: st.evidence, sessionId: st.sessionId };
       }
     }
-    if (!window.ConsentCmp || typeof ConsentCmp.classifyText !== 'function') {
+    const cmp = cmpApi();
+    if (!cmp || typeof cmp.classifyText !== 'function') {
       return { ok: false, error: 'cmp_module_missing' };
     }
     let list = candidates();

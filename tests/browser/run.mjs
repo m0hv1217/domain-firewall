@@ -1,9 +1,11 @@
-// Domain Firewall 2.8.1  真机验收装置
+// Domain Firewall 2.8.3  真机验收装置
 // 用法：
 //   node tests/browser/run.mjs --extension dist/chrome
 //   node tests/browser/run.mjs --extension dist/chrome --repeat=5
 //   node tests/browser/run.mjs --extension dist/chrome --phase=priority
 //   node tests/browser/run.mjs --extension dist/chrome --phase=consent1
+//   node tests/browser/run.mjs --extension dist/chrome --phase=consent2   # 只跑弹窗本页策略 + 导入导出
+//   node tests/browser/run.mjs --extension dist/chrome --phase=xss
 //
 // 只使用本机 Chrome + 本地 HTTP 服务；Chrome 使用 .dsh-dev 下的临时 profile，跑完删除。
 // 不接触用户日常浏览器 profile。所有网络判定以 CDP Network.* 事件为准。
@@ -15,6 +17,7 @@ import { startServer, PORT } from './server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
+const EXPECTED_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')).version;
 const CHROME = process.env.DF_CHROME || (process.platform === 'win32'
   ? path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google/Chrome/Application/chrome.exe')
   : '/usr/bin/google-chrome');
@@ -1243,8 +1246,10 @@ async function testA8e(ctx) {
     fs.existsSync(path.join(ROOT, 'dist/firefox/psl.js')) &&
     fs.existsSync(path.join(ROOT, 'dist/chrome/psl.js')) &&
     fs.existsSync(path.join(ROOT, 'dist/chrome/media-observer.js'));
+  const versionOk = chromeManifest.version === EXPECTED_VERSION && ffManifest.version === EXPECTED_VERSION;
   record('A8.5', 'Firefox 包 content_scripts 含 content.js / media-observer.js，且 background.scripts 顺序仍正确',
-    ffHasContent && ffHasObserver && ffBgOrderOk && filesExist, {
+    ffHasContent && ffHasObserver && ffBgOrderOk && filesExist && versionOk, {
+      versionOk,
       chromeVersion: chromeManifest.version,
       firefoxVersion: ffManifest.version,
       firefoxContentScripts: ffCs,
@@ -1997,6 +2002,688 @@ async function testConsent1(ctx) {
   }
 }
 
+// ============================================================================
+// 2.8.4：弹窗"本页策略" + 站点策略 JSON 导入/导出
+// 真实驱动：真实 action popup（chrome.action.openPopup，站点由后台按 tabId 推导）
+// 与真实设置页 options.html 的 DOM；不 mock 存储。
+// ============================================================================
+
+async function listActionPopupTargets(ctx) {
+  try {
+    const list = await fetchJson(`http://127.0.0.1:${ctx.port}/json/list`);
+    return (Array.isArray(list) ? list : []).filter((t) =>
+      t && t.type === 'page' && /\/popup\.html$/.test(t.url || ''));
+  } catch {
+    return [];
+  }
+}
+
+async function closeAnyActionPopupTargets(ctx) {
+  const targets = await listActionPopupTargets(ctx);
+  let closed = 0;
+  for (const target of targets) {
+    try {
+      await ctx.browser.send('Target.closeTarget', { targetId: target.id });
+      closed += 1;
+    } catch { /* 目标可能已被浏览器关闭 */ }
+  }
+  if (targets.length) {
+    await waitUntil(async () => (await listActionPopupTargets(ctx)).length === 0, 3000, 100);
+  }
+  return closed;
+}
+
+async function readPopupPolicyState(popup) {
+  if (!popup || popup.ok !== true || !popup.cdp) {
+    return {
+      selectFound: false,
+      value: null,
+      options: [],
+      optionsCount: 0,
+      hint: null,
+      disabled: null,
+      readyState: null,
+      readError: popup && popup.error ? String(popup.error) : 'popup_not_open',
+    };
+  }
+  try {
+    return await popup.cdp.eval(`(() => {
+      const sel = document.getElementById('consent-page-policy');
+      const hint = document.getElementById('consent-policy');
+      const options = sel ? Array.from(sel.options).map((o) => o.value) : [];
+      return {
+        selectFound: !!sel,
+        value: sel ? sel.value : null,
+        options,
+        optionsCount: options.length,
+        hint: hint ? hint.textContent : null,
+        disabled: sel ? sel.disabled : null,
+        readyState: document.readyState,
+      };
+    })()`);
+  } catch (error) {
+    return {
+      selectFound: false,
+      value: null,
+      options: [],
+      optionsCount: 0,
+      hint: null,
+      disabled: null,
+      readyState: null,
+      readError: String(error),
+    };
+  }
+}
+
+async function readPopupRuntimeLastError(popup, tabId) {
+  if (!popup || popup.ok !== true || !popup.cdp) {
+    return { seen: false, reason: 'popup_not_open', value: null, status: 'not_run' };
+  }
+  if (!Number.isInteger(tabId)) {
+    return { seen: false, reason: 'no_tab_id', value: null, status: 'not_run' };
+  }
+  try {
+    const result = await popup.cdp.eval(`new Promise((resolve) => {
+      let settled = false;
+      let last = null;
+      const finish = (status) => {
+        if (settled) return;
+        settled = true;
+        resolve({ lastError: last, status });
+      };
+      try {
+        chrome.runtime.sendMessage({ type: 'consent-policy-current', tabId: ${tabId} }, () => {
+          last = chrome.runtime.lastError
+            ? String(chrome.runtime.lastError.message || chrome.runtime.lastError)
+            : null;
+          finish('callback');
+        });
+      } catch (error) {
+        last = 'sync:' + String(error);
+        finish('sync_error');
+      }
+      setTimeout(() => finish('timeout'), 1500);
+    })`);
+    return {
+      seen: !!(result && result.lastError),
+      reason: null,
+      value: result && result.lastError !== undefined ? result.lastError : null,
+      status: result && result.status ? result.status : 'unknown',
+    };
+  } catch (error) {
+    return { seen: false, reason: 'eval_error', value: String(error), status: 'eval_error' };
+  }
+}
+
+async function waitForPopupPolicyState(popup, predicate, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 5000;
+  const intervalMs = Number.isFinite(options.intervalMs) ? options.intervalMs : 100;
+  const started = Date.now();
+  let attempts = 0;
+  let state = await readPopupPolicyState(popup);
+  if (!popup || popup.ok !== true) {
+    const lastError = await readPopupRuntimeLastError(popup, popup && popup.tabId);
+    return {
+      ok: false,
+      timedOut: false,
+      state,
+      attempts,
+      elapsedMs: 0,
+      lastError,
+      popupOpen: {
+        ok: false,
+        attempts: (popup && popup.openAttempts) || 0,
+        errors: (popup && popup.openErrors) || [],
+        preclosedTargets: (popup && popup.preclosedTargets) || 0,
+      },
+    };
+  }
+  while (Date.now() - started < timeoutMs) {
+    attempts += 1;
+    state = await readPopupPolicyState(popup);
+    let matched = false;
+    try { matched = predicate(state) === true; } catch { matched = false; }
+    if (matched) {
+      const lastError = await readPopupRuntimeLastError(popup, popup.tabId);
+      return {
+        ok: true,
+        timedOut: false,
+        state,
+        attempts,
+        elapsedMs: Date.now() - started,
+        lastError,
+        popupOpen: {
+          ok: true,
+          attempts: popup.openAttempts || 0,
+          errors: popup.openErrors || [],
+          preclosedTargets: popup.preclosedTargets || 0,
+        },
+      };
+    }
+    await sleep(intervalMs);
+  }
+  state = await readPopupPolicyState(popup);
+  const lastError = await readPopupRuntimeLastError(popup, popup.tabId);
+  return {
+    ok: false,
+    timedOut: true,
+    state,
+    attempts,
+    elapsedMs: Date.now() - started,
+    lastError,
+    popupOpen: {
+      ok: true,
+      attempts: popup.openAttempts || 0,
+      errors: popup.openErrors || [],
+      preclosedTargets: popup.preclosedTargets || 0,
+    },
+  };
+}
+
+function popupWaitDetails(wait, extra = {}) {
+  const state = (wait && wait.state) || {};
+  const lastError = (wait && wait.lastError) || { seen: false, reason: 'missing_probe', value: null, status: 'not_run' };
+  return {
+    stable: !!(wait && wait.ok),
+    timedOut: !!(wait && wait.timedOut),
+    attempts: wait ? wait.attempts : 0,
+    elapsedMs: wait ? wait.elapsedMs : null,
+    selectValue: state.value === undefined ? null : state.value,
+    optionsCount: state.optionsCount === undefined ? 0 : state.optionsCount,
+    options: Array.isArray(state.options) ? state.options : [],
+    policyHint: state.hint === undefined ? null : state.hint,
+    selectDisabled: state.disabled === undefined ? null : state.disabled,
+    readyState: state.readyState || null,
+    readError: state.readError || null,
+    runtimeLastErrorSeen: !!(lastError && lastError.seen),
+    runtimeLastError: lastError && lastError.value !== undefined ? lastError.value : null,
+    runtimeLastErrorProbe: {
+      status: lastError && lastError.status ? lastError.status : 'unknown',
+      reason: lastError && lastError.reason ? lastError.reason : null,
+    },
+    popupOpenAttempts: wait && wait.popupOpen ? wait.popupOpen.attempts : null,
+    popupOpenErrors: wait && wait.popupOpen ? wait.popupOpen.errors : [],
+    preclosedPopupTargets: wait && wait.popupOpen ? wait.popupOpen.preclosedTargets : null,
+    ...extra,
+  };
+}
+
+async function openActionPopup(ctx, options = {}) {
+  const maxAttempts = Math.max(1, Math.min(3, Number(options.maxAttempts) || 3));
+  const errors = [];
+  let preclosedTargets = 0;
+  let lastInfo = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    preclosedTargets += await closeAnyActionPopupTargets(ctx);
+    // openPopup 依赖活动浏览器窗口；重试前把当前标签页与窗口重新聚焦。
+    await ctlEval(ctx, `(async () => {
+      try {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const tab = tabs && tabs[0];
+        if (tab && Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId, { focused: true });
+        if (tab && Number.isInteger(tab.id)) await chrome.tabs.update(tab.id, { active: true });
+      } catch { /* 保持原窗口状态继续尝试 */ }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      return true;
+    })()`).catch(() => {});
+    const opened = await ctlEval(ctx,
+      `chrome.action.openPopup().then(() => true).catch((e) => String((e && e.message) || e))`);
+    if (opened !== true) {
+      errors.push({ attempt, stage: 'openPopup', error: 'openPopup: ' + opened });
+      await sleep(350);
+      continue;
+    }
+    lastInfo = await waitForTarget(ctx.port,
+      (t) => t.type === 'page' && /\/popup\.html$/.test(t.url || ''), 5000);
+    if (!lastInfo) {
+      errors.push({ attempt, stage: 'target', error: 'popup target not found' });
+      await closeAnyActionPopupTargets(ctx);
+      await sleep(350);
+      continue;
+    }
+    let cdp = null;
+    try {
+      cdp = await CDP.connect(lastInfo.webSocketDebuggerUrl, 'popup-2.8.4');
+      await cdp.send('Runtime.enable');
+    } catch (error) {
+      errors.push({ attempt, stage: 'cdp', error: String(error) });
+      try { if (cdp) cdp.close(); } catch { /* ignore */ }
+      await closeAnyActionPopupTargets(ctx);
+      await sleep(350);
+      continue;
+    }
+    const ready = await waitUntil(async () => {
+      try {
+        return (await cdp.eval(
+          `document.readyState === 'complete' && !!document.getElementById('consent-page-policy')`)) === true;
+      } catch { return false; }
+    }, 5000, 150);
+    if (ready === true) {
+      return {
+        ok: true,
+        info: lastInfo,
+        cdp,
+        tabId: Number.isInteger(options.tabId) ? options.tabId : null,
+        openAttempts: attempt,
+        openErrors: errors,
+        preclosedTargets,
+        error: null,
+      };
+    }
+    errors.push({ attempt, stage: 'ready', error: 'popup page not ready' });
+    try { cdp.close(); } catch { /* ignore */ }
+    await closeAnyActionPopupTargets(ctx);
+    await sleep(350);
+  }
+  return {
+    ok: false,
+    info: lastInfo,
+    cdp: null,
+    tabId: Number.isInteger(options.tabId) ? options.tabId : null,
+    openAttempts: maxAttempts,
+    openErrors: errors,
+    preclosedTargets,
+    error: 'popup failed after ' + maxAttempts + ' attempts: ' + JSON.stringify(errors),
+  };
+}
+
+async function closeActionPopup(ctx, popup) {
+  try { if (popup && popup.cdp) popup.cdp.close(); } catch { /* ignore */ }
+  try {
+    if (popup && popup.info) {
+      await ctx.browser.send('Target.closeTarget', { targetId: popup.info.id });
+    }
+  } catch { /* 目标可能已关闭 */ }
+  await closeAnyActionPopupTargets(ctx);
+  await sleep(150);
+}
+
+async function readConsentPolicies(ctx) {
+  const v = await ctlEval(ctx, 'chrome.storage.local.get({ consentSitePolicies: [] })');
+  return Array.isArray(v.consentSitePolicies) ? v.consentSitePolicies : [];
+}
+
+async function writeConsentPolicies(ctx, list) {
+  await ctlEval(ctx, `chrome.storage.local.set(${JSON.stringify({ consentSitePolicies: list })})`);
+  await sleep(350);
+  return readConsentPolicies(ctx);
+}
+
+async function testConsentPolicyUi(ctx) {
+  await resetAll(ctx);
+  await setStorage(ctx, {
+    mode: 'record',
+    privacyIntelligenceEnabled: false,
+    consentGuardEnabled: true,
+    consentGuardDefaultMode: 'ask',
+    consentSitePolicies: [],
+    consentHistory: [],
+  });
+  let page = null;
+  let popup = null;
+  const extraTabs = [];
+  try {
+    // 让 page.test 成为当前窗口的活动标签页：真实 action popup 通过
+    // chrome.tabs.query({active:true,currentWindow:true}) 才能拿到它。
+    page = await openScenarioPage(ctx.browser, ctx.port, 'baseline');
+    await waitPageDone(page, 25000);
+    const tabId = await findTabIdByUrl(ctx, 'page.test');
+    if (!Number.isInteger(tabId)) throw new Error('page.test tab not found');
+    try {
+      const ti = await ctlEval(ctx, `chrome.tabs.get(${tabId})`);
+      if (ti && Number.isInteger(ti.windowId)) {
+        await ctlEval(ctx, `chrome.windows.update(${ti.windowId}, { focused: true })`);
+      }
+    } catch { /* ignore */ }
+    await ctlEval(ctx, `chrome.tabs.update(${tabId}, { active: true })`);
+    await sleep(500);
+
+    // ---------- P1：弹窗出现"本页策略"行，默认"继承默认" ----------
+    popup = await openActionPopup(ctx, { tabId });
+    const p1Wait = await waitForPopupPolicyState(popup, (state) =>
+      state.selectFound === true &&
+      state.disabled === false &&
+      state.value === '' &&
+      state.optionsCount >= 5 &&
+      ['', 'ask', 'observe', 'quarantine', 'allow'].every((v) => state.options.includes(v)) &&
+      /继承默认/.test(state.hint || ''),
+      { timeoutMs: 5000, intervalMs: 100 });
+    record('P1', 'V1：弹窗出现"本页策略"下拉，默认"继承默认"、可操作、含 4 个档位',
+      p1Wait.ok,
+      popupWaitDetails(p1Wait, {
+        popupOpen: {
+          ok: popup.ok === true,
+          error: popup.error || null,
+          attempts: popup.openAttempts || 0,
+          errors: popup.openErrors || [],
+        },
+      }));
+    // ---------- P2：弹窗改本站档位 -> 立即写入 storage.local ----------
+    const p2 = popup.ok ? await popup.cdp.eval(`(() => {
+      const sel = document.getElementById('consent-page-policy');
+      if (!sel) return null;
+      sel.value = 'observe';
+      sel.dispatchEvent(new Event('change'));
+      return sel.value;
+    })()`) : null;
+    const entryP2 = await waitUntil(async () => {
+      const list = await readConsentPolicies(ctx);
+      const hit = list.find((p) => p && p.host === 'page.test');
+      return hit && hit.mode === 'observe' ? hit : false;
+    }, 8000);
+    record('P2', 'V1：弹窗改"纯观察"后 chrome.storage.local 立即出现 page.test 条目且 mode 正确',
+      !!(entryP2 && entryP2.host === 'page.test' && entryP2.mode === 'observe'),
+      { selectValue: p2, entry: entryP2 });
+
+    // ---------- P3：关掉重开弹窗仍是该值 ----------
+    // 弹窗的 refreshConsentPolicy() 是异步的：openPopup 成功只代表页面加载完，
+    // 下拉值/提示文案还要等 consent-policy-current 返回。这里必须等稳定态再断言。
+    await closeActionPopup(ctx, popup);
+    popup = await openActionPopup(ctx, { tabId });
+    const p3Wait = await waitForPopupPolicyState(popup, (state) =>
+      state.selectFound === true &&
+      state.disabled === false &&
+      state.value === 'observe' &&
+      /本站自定义/.test(state.hint || ''),
+      { timeoutMs: 5000, intervalMs: 100 });
+    record('P3', 'V1：关掉重开弹窗仍回显本站档位（本站自定义）',
+      p3Wait.ok,
+      popupWaitDetails(p3Wait, {
+        popupOpen: {
+          ok: popup.ok === true,
+          error: popup.error || null,
+          attempts: popup.openAttempts || 0,
+          errors: popup.openErrors || [],
+        },
+      }));
+    await closeActionPopup(ctx, popup);
+    popup = null;
+    // ---------- P4：V2 不采信消息里自称的 host ----------
+    const spoof = await ctlMessage(ctx, {
+      type: 'consent-policy-set', tabId, host: 'victim.test', mode: 'allow',
+    });
+    const spoofState = await waitUntil(async () => {
+      const list = await readConsentPolicies(ctx);
+      const hit = list.find((p) => p && p.host === 'page.test');
+      return hit && hit.mode === 'allow' ? list : false;
+    }, 8000);
+    record('P4', 'V2：消息里塞 host=victim.test 无效，只改真实 host（page.test）',
+      !!(spoof && spoof.ok === true && spoof.host === 'page.test' && spoofState &&
+        !spoofState.some((p) => p.host === 'victim.test') &&
+        spoofState.some((p) => p.host === 'page.test' && p.mode === 'allow')),
+      { spoof, list: spoofState });
+
+    // ---------- P5 / P6：非 http(s) 标签页 -> bad_page 且不写策略 ----------
+    const chromeTab = await ctlEval(ctx, `chrome.tabs.create({ url: 'chrome://version/' })`);
+    let chromeTabId = null;
+    if (chromeTab && Number.isInteger(chromeTab.id)) {
+      chromeTabId = chromeTab.id;
+      extraTabs.push(chromeTab.id);
+    }
+    const chromeUrl = chromeTabId == null ? false : await waitUntil(async () => {
+      try {
+        const tb = await ctlEval(ctx, `chrome.tabs.get(${chromeTabId})`);
+        return tb && typeof tb.url === 'string' && tb.url.startsWith('chrome://') ? tb.url : false;
+      } catch { return false; }
+    }, 8000);
+    const bytesBefore = stableJson(await readConsentPolicies(ctx));
+    const badSet = chromeTabId == null
+      ? { ok: false, error: 'no_chrome_tab' }
+      : await ctlMessage(ctx, { type: 'consent-policy-set', tabId: chromeTabId, mode: 'observe' });
+    const badCur = chromeTabId == null
+      ? { ok: false, error: 'no_chrome_tab' }
+      : await ctlMessage(ctx, { type: 'consent-policy-current', tabId: chromeTabId });
+    const bytesAfter = stableJson(await readConsentPolicies(ctx));
+    record('P5', 'V2：chrome:// 标签页返回 {ok:false,error:"bad_page"} 且不写策略（存储逐字节不变）',
+      !!(badSet && badSet.ok === false && badSet.error === 'bad_page' &&
+        bytesBefore === bytesAfter && chromeUrl),
+      { chromeUrl, badSet, unchanged: bytesBefore === bytesAfter });
+    record('P6', 'V2：consent-policy-current 对 chrome:// 同样返回 bad_page',
+      !!(badCur && badCur.ok === false && badCur.error === 'bad_page'),
+      { chromeUrl, badCur });
+
+    // ---------- P7：V3 导出对象结构 ----------
+    // 设置页的 consentPoliciesState 靠 storage.onChanged 异步同步，先等它对齐。
+    const synced = await waitUntil(async () => {
+      const n = await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport().policies.length');
+      const list = await readConsentPolicies(ctx);
+      return n === list.length ? list.length : false;
+    }, 8000);
+    const exportPayload = await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport()');
+    const exportedAtOk = !!(exportPayload && typeof exportPayload.exportedAt === 'string' &&
+      !Number.isNaN(Date.parse(exportPayload.exportedAt)));
+    record('P7', 'V3：导出含 schemaVersion / exportedAt / policies，条目数与当前策略数一致',
+      !!(exportPayload && exportPayload.schemaVersion === 1 && exportedAtOk &&
+        Array.isArray(exportPayload.policies) &&
+        exportPayload.policies.length === synced &&
+        exportPayload.policies.every((p) => typeof p.host === 'string' &&
+          typeof p.mode === 'string' && typeof p.includeSubdomains === 'boolean')),
+      { schemaVersion: exportPayload && exportPayload.schemaVersion, exportedAt: exportPayload && exportPayload.exportedAt, count: exportPayload && exportPayload.policies && exportPayload.policies.length, synced });
+
+    // ---------- P8：V4 导入 3 条（2 合法 1 非法） ----------
+    const base = await writeConsentPolicies(ctx, [{
+      host: 'keep.test', mode: 'ask', includeSubdomains: false, ttlMs: 300000, updatedAt: Date.now(),
+    }]);
+    const importDoc = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      policies: [
+        { host: 'newone.test', mode: 'observe', includeSubdomains: false, ttlMs: 600000, updatedAt: Date.now() },
+        { host: 'newtwo.test', mode: 'quarantine', includeSubdomains: true, ttlMs: 1800000, updatedAt: Date.now() },
+        { host: 'not a host!/x', mode: 'allow', ttlMs: 300000 },
+      ],
+    };
+    await ctlEval(ctx, `(() => {
+      const panel = document.getElementById('consent-import-panel');
+      if (panel) panel.hidden = false;
+      document.getElementById('consent-import-text').value = ${JSON.stringify(JSON.stringify(importDoc, null, 2))};
+      document.getElementById('consent-import-apply').click();
+      return true;
+    })()`);
+    const afterImport = await waitUntil(async () => {
+      const list = await readConsentPolicies(ctx);
+      return (list.some((p) => p.host === 'newone.test') && list.some((p) => p.host === 'newtwo.test'))
+        ? list : false;
+    }, 10000);
+    const ioMsg = await ctlEval(ctx, `document.getElementById('consent-io-msg').textContent`);
+    record('P8', 'V4：导入 3 条（2 合法 1 非法）后策略数 +2，非法项未入表，提示条数',
+      !!(afterImport && afterImport.length === base.length + 2 &&
+        !afterImport.some((p) => String(p.host).toLowerCase().includes('not a host')) &&
+        afterImport.some((p) => p.host === 'keep.test') &&
+        /2 条已导入/.test(ioMsg || '') && /1 条被拒/.test(ioMsg || '')),
+      { baseCount: base.length, afterCount: afterImport && afterImport.length, hosts: afterImport && afterImport.map((p) => p.host), ioMsg });
+
+    // ---------- P9：V4 导入 >200 条被整体拒绝 ----------
+    const tooMany = {
+      schemaVersion: 1, exportedAt: new Date().toISOString(),
+      policies: Array.from({ length: 201 }, (_, i) => ({ host: `bulk${i}.test`, mode: 'ask', ttlMs: 300000 })),
+    };
+    const beforeOver = stableJson(await readConsentPolicies(ctx));
+    const overRes = await ctlEval(ctx, `window.__dfImportConsentPolicies(${JSON.stringify(JSON.stringify(tooMany))})`);
+    const afterOver = stableJson(await readConsentPolicies(ctx));
+    record('P9', 'V4：导入 201 条被整体拒绝，存储逐字节不变',
+      !!(overRes && overRes.ok === false && overRes.error === 'too_many' && beforeOver === afterOver),
+      { overRes, count: tooMany.policies.length, unchanged: beforeOver === afterOver });
+
+    // ---------- P10：V5 导出 -> 清空 -> 导入 回环一致 ----------
+    await writeConsentPolicies(ctx, [
+      { host: 'rt2.test', mode: 'quarantine', includeSubdomains: true, ttlMs: 600000, updatedAt: 1700000000002 },
+      { host: 'rt1.test', mode: 'observe', includeSubdomains: false, ttlMs: 300000, updatedAt: 1700000000001 },
+      { host: 'rt3.test', mode: 'ask', includeSubdomains: false, ttlMs: 1800000, updatedAt: 1700000000003 },
+    ]);
+    const roundIn = await waitUntil(async () => {
+      const n = await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport().policies.length');
+      return n === 3 ? await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport()') : false;
+    }, 8000);
+    await writeConsentPolicies(ctx, []);
+    const cleared = await readConsentPolicies(ctx);
+    const backRes = await ctlEval(ctx, `window.__dfImportConsentPolicies(${JSON.stringify(JSON.stringify(roundIn))})`);
+    const roundOut = await waitUntil(async () => {
+      const n = await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport().policies.length');
+      return n === 3 ? await ctlEval(ctx, 'window.__dfBuildConsentPolicyExport()') : false;
+    }, 8000);
+    const inPolicies = roundIn && Array.isArray(roundIn.policies) ? roundIn.policies : [];
+    const outPolicies = roundOut && Array.isArray(roundOut.policies) ? roundOut.policies : [];
+    record('P10', 'V5：导出清空导入 回环，host 集合与 mode 完全一致、stableJson 相等',
+      !!(cleared.length === 0 && backRes && backRes.ok === true &&
+        inPolicies.length === 3 && outPolicies.length === 3 &&
+        stableJson(inPolicies) === stableJson(outPolicies)),
+      {
+        cleared: cleared.length, backRes,
+        inJson: stableJson(inPolicies).slice(0, 700),
+        outJson: stableJson(outPolicies).slice(0, 700),
+        same: stableJson(inPolicies) === stableJson(outPolicies),
+      });
+
+    // ---------- P11：未知 mode 被拒且不写存储 ----------
+    const beforeBadMode = stableJson(await readConsentPolicies(ctx));
+    const badMode = await ctlMessage(ctx, { type: 'consent-policy-set', tabId, mode: 'nuke' });
+    const afterBadMode = stableJson(await readConsentPolicies(ctx));
+    record('P11', 'V2：mode 不在 ask/observe/quarantine/allow 时拒绝且不写存储',
+      !!(badMode && badMode.ok === false && beforeBadMode === afterBadMode),
+      { badMode, unchanged: beforeBadMode === afterBadMode });
+
+    // ---------- P12：缺少 tabId 的请求被拒（无法凭空设策略） ----------
+    const beforeNoTab = stableJson(await readConsentPolicies(ctx));
+    const noTab = await ctlMessage(ctx, { type: 'consent-policy-set', mode: 'allow' });
+    const afterNoTab = stableJson(await readConsentPolicies(ctx));
+    record('P12', 'V2：不带 tabId 的 consent-policy-set 被拒且不写存储',
+      !!(noTab && noTab.ok === false && beforeNoTab === afterNoTab),
+      { noTab, unchanged: beforeNoTab === afterNoTab });
+
+    // ---------- P13：弹窗选"继承默认"删除本站条目 ----------
+    // P5 建的 chrome:// 标签页可能已抢到活动位，先把 page.test 切回活动标签页，
+    // 否则真实 action popup 会把"当前页"解析成 chrome://（那正是 P5 断言 bad_page 的行为）。
+    try {
+      const ti2 = await ctlEval(ctx, `chrome.tabs.get(${tabId})`);
+      if (ti2 && Number.isInteger(ti2.windowId)) {
+        await ctlEval(ctx, `chrome.windows.update(${ti2.windowId}, { focused: true })`);
+      }
+    } catch { /* ignore */ }
+    await ctlEval(ctx, `chrome.tabs.update(${tabId}, { active: true })`);
+    await sleep(500);
+    await writeConsentPolicies(ctx, [{
+      host: 'page.test', mode: 'quarantine', includeSubdomains: false, ttlMs: 300000, updatedAt: Date.now(),
+    }]);
+    popup = await openActionPopup(ctx, { tabId });
+    // 打开弹窗后先等异步回填完成，再读取/操作下拉；否则读到初始 '' 会让 P13 误判。
+    const p13preWait = await waitForPopupPolicyState(popup, (state) =>
+      state.selectFound === true &&
+      state.disabled === false &&
+      state.value === 'quarantine' &&
+      /本站自定义/.test(state.hint || ''),
+      { timeoutMs: 5000, intervalMs: 100 });
+    if (p13preWait.ok) {
+      await popup.cdp.eval(`(() => {
+        const sel = document.getElementById('consent-page-policy');
+        if (!sel) return false;
+        sel.value = '';
+        sel.dispatchEvent(new Event('change'));
+        return true;
+      })()`);
+    }
+    const p13gone = await waitUntil(async () => {
+      const list = await readConsentPolicies(ctx);
+      return list.some((p) => p.host === 'page.test') ? false : list;
+    }, 8000);
+    // onchange 的 finally 会异步 refreshConsentPolicy，继续等下拉回到稳定态。
+    const p13afterWait = await waitForPopupPolicyState(popup, (state) =>
+      state.selectFound === true &&
+      state.disabled === false &&
+      state.value === '' &&
+      /继承默认/.test(state.hint || ''),
+      { timeoutMs: 5000, intervalMs: 100 });
+    record('P13', 'V1：弹窗选"继承默认"后删除本站条目，下拉回到继承默认、提示回落默认策略',
+      p13preWait.ok && p13gone && p13afterWait.ok,
+      {
+        pre: popupWaitDetails(p13preWait),
+        after: popupWaitDetails(p13afterWait),
+        list: p13gone,
+        popupOpen: {
+          ok: popup.ok === true,
+          error: popup.error || null,
+          attempts: popup.openAttempts || 0,
+          errors: popup.openErrors || [],
+        },
+      });
+    await closeActionPopup(ctx, popup);
+    popup = null;
+    // ---------- P14：真实的 <input type=file> 导入路径 ----------
+    await writeConsentPolicies(ctx, []);
+    const fixture = path.join(ROOT, '.dsh-dev', 'consent-import-fixture-2.8.4.json');
+    fs.writeFileSync(fixture, JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      policies: [{ host: 'file.test', mode: 'observe', includeSubdomains: false, ttlMs: 600000 }],
+    }, null, 2), 'utf8');
+    let fileDriveOk = false;
+    let fileDriveError = null;
+    try {
+      // 正常使用时 input 是 hidden 的；headless 里先去掉 hidden 再交给 CDP 设文件，
+      // 走的仍然是真实的 onchange -> importConsentPoliciesFile 路径。
+      await ctlEval(ctx, `(() => {
+        const el = document.getElementById('consent-import-file');
+        el.hidden = false;
+        const panel = document.getElementById('consent-import-panel');
+        if (panel) panel.hidden = false;
+        return true;
+      })()`);
+      await ctx.control.cdp.send('DOM.enable');
+      const doc = await ctx.control.cdp.send('DOM.getDocument', { depth: -1 });
+      const node = await ctx.control.cdp.send('DOM.querySelector', {
+        nodeId: doc.root.nodeId, selector: '#consent-import-file',
+      });
+      await ctx.control.cdp.send('DOM.setFileInputFiles', { files: [fixture], nodeId: node.nodeId });
+      fileDriveOk = true;
+    } catch (e) { fileDriveError = String(e); }
+    const fromFile = await waitUntil(async () => {
+      const list = await readConsentPolicies(ctx);
+      return list.find((p) => p.host === 'file.test') || false;
+    }, 10000);
+    record('P14', 'V4：真实 <input type=file> 选文件导入生效（走 onchange 真实路径）',
+      !!(fileDriveOk && fromFile && fromFile.mode === 'observe'),
+      { fileDriveOk, fileDriveError, fromFile });
+    try { fs.rmSync(fixture, { force: true }); } catch { /* ignore */ }
+
+    // ---------- P15：消息形状回归（2.8.4 回归修复） ----------
+    // media-hints 的 hosts 缺省 / 空数组必须放行，交给 handler 走 count:0 / ignored:true；
+    // 只有真的带了 hosts 才校验形状。同时确认老消息（security-policy 等）不会被要求带 tabId。
+    const hintsNoHosts = await ctlMessage(ctx, { type: 'media-hints' });
+    const hintsEmpty = await ctlMessage(ctx, { type: 'media-hints', hosts: [] });
+    const hintsBad = await ctlMessage(ctx, { type: 'media-hints', hosts: 'not-an-array' });
+    record('P15', 'media-hints：hosts 缺省/空数组放行（不再 bad_message），坏形状仍拒绝',
+      !!(hintsNoHosts && hintsNoHosts.ok === true &&
+        hintsEmpty && hintsEmpty.ok === true &&
+        hintsBad && hintsBad.ok === false && hintsBad.error === 'bad_message' &&
+        hintsBad.reason === 'hosts'),
+      { hintsNoHosts, hintsEmpty, hintsBad });
+
+    // ---------- P16：老消息不要求 tabId（回归修复） ----------
+    const legacyNoTabId = await Promise.all([
+      ctlMessage(ctx, { type: 'security-policy' }),
+      ctlMessage(ctx, { type: 'picker-list' }),
+      ctlMessage(ctx, { type: 'budget-snapshot' }),
+      ctlMessage(ctx, { type: 'custom-list' }),
+      ctlMessage(ctx, { type: 'validate-storage' }),
+      ctlMessage(ctx, { type: 'media-grants-list' }),
+    ]);
+    const legacyOk = legacyNoTabId.every((r) => r && r.ok !== false);
+    record('P16', '老消息（security-policy / picker-list / budget-snapshot / custom-list / validate-storage / media-grants-list）不带 tabId 仍正常',
+      legacyOk,
+      { responses: legacyNoTabId.map((r) => (r && r.ok === false ? { ok: r.ok, error: r.error, reason: r.reason } : { ok: r && r.ok })) });
+  } finally {
+    try { await closeActionPopup(ctx, popup); } catch { /* ignore */ }
+    for (const id of extraTabs) {
+      try { await ctlEval(ctx, `chrome.tabs.remove(${id})`); } catch { /* ignore */ }
+    }
+    if (page) { try { await closePage(ctx.browser, page); } catch { /* ignore */ } }
+    try {
+      await setStorage(ctx, { mode: 'block', whitelist: [], consentGuardEnabled: false, consentSitePolicies: [] });
+    } catch { /* ignore */ }
+    await sleep(300);
+  }
+}
+
 async function testPriority(ctx) {
   await resetAll(ctx);
   try {
@@ -2657,6 +3344,215 @@ async function testS6TierSmoke(ctx) {
   }
 }
 
+
+async function testCoreRuleStatus(ctx) {
+  const RETRY_TITLE_RE = /^拦截规则写入失败，正在重试（第 (\d+)\/5 次）$/;
+  const EXHAUSTED_TITLE = '拦截规则未能生效，请重建规则';
+  const readStatus = async () => {
+    const r = await ctlEval(ctx, 'chrome.storage.session.get({ coreRuleStatus: null })');
+    return r && r.coreRuleStatus ? r.coreRuleStatus : null;
+  };
+  const readAction = async () => {
+    const badge = await ctlEval(ctx, 'chrome.action.getBadgeText({})');
+    const title = await ctlEval(ctx, 'chrome.action.getTitle({})');
+    return { badge, title };
+  };
+  const readUi = async () => ctlEval(ctx,
+    "(document.getElementById('core-rule-status')||{}).textContent || ''");
+  let originalSaved = false;
+  try {
+    await resetAll(ctx);
+    await ctx.swCdp.eval('globalThis.__dfOrigUpdateDynamicRules = chrome.declarativeNetRequest.updateDynamicRules; true');
+    originalSaved = true;
+    await ctx.swCdp.eval("Object.defineProperty(chrome.declarativeNetRequest, 'updateDynamicRules', { configurable: true, writable: true, value: async () => { throw new Error('__df_core_status_test__'); } }); true");
+
+    await setStorage(ctx, { whitelist: ['df-status-1.test'] });
+    const first = await waitUntil(async () => {
+      const s = await readStatus();
+      return s && s.attempts >= 1 ? s : false;
+    }, 10000, 200);
+    const action1 = await readAction();
+    const ui1 = await waitUntil(async () => (await readUi()) || false, 5000, 200);
+    record('CORE.1', '核心规则首次失败：角标 !，title 与设置页均为「正在重试（第 1/5 次）」',
+      !!first && first.state === 'retrying' && first.attempts === 1 &&
+      action1.badge === '!' && RETRY_TITLE_RE.test(action1.title) && ui1 === action1.title,
+      { status: first, action: action1, uiText: ui1 });
+
+    for (let i = 2; i <= 5; i++) {
+      await setStorage(ctx, { whitelist: ['df-status-' + i + '.test'] });
+      const ok = await waitUntil(async () => {
+        const s = await readStatus();
+        return s && s.attempts >= i ? s : false;
+      }, 10000, 200);
+      if (!ok) throw new Error('core status attempts did not reach ' + i);
+    }
+    const exhausted = await waitUntil(async () => {
+      const s = await readStatus();
+      return s && s.state === 'exhausted' ? s : false;
+    }, 5000, 200);
+    const action5 = await readAction();
+    const ui5 = await readUi();
+    const shot = await ctx.control.cdp.send('Page.captureScreenshot', { format: 'png' });
+    const shotPath = path.join(ROOT, '.dsh-dev', 'qa', 'core-status-exhausted-2.8.3.png');
+    fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+    fs.writeFileSync(shotPath, Buffer.from(shot.data, 'base64'));
+    record('CORE.2', '核心规则重试用尽：角标 ×，title 与设置页均为「未能生效，请重建规则」，并留存截图',
+      !!exhausted && exhausted.attempts === 5 && action5.badge === '\u00d7' &&
+      action5.title === EXHAUSTED_TITLE && ui5 === EXHAUSTED_TITLE && fs.existsSync(shotPath),
+      { status: exhausted, action: action5, uiText: ui5, screenshot: shotPath });
+
+    await ctx.swCdp.eval('Object.defineProperty(chrome.declarativeNetRequest, \'updateDynamicRules\', { configurable: true, writable: true, value: globalThis.__dfOrigUpdateDynamicRules }); delete globalThis.__dfOrigUpdateDynamicRules; true');
+    originalSaved = false;
+    await setStorage(ctx, { whitelist: [] });
+    const cleared = await waitUntil(async () => {
+      const s = await readStatus();
+      const a = await readAction();
+      const ui = await readUi();
+      return (!s && a.badge === '' && a.title === '' && ui === '') ? { status: s, action: a, uiText: ui } : false;
+    }, 12000, 200);
+    record('CORE.3', '恢复写入后角标 / title / 设置页状态全部清空', !!cleared, { cleared: cleared || null });
+  } finally {
+    if (originalSaved) {
+      try { await ctx.swCdp.eval('if (globalThis.__dfOrigUpdateDynamicRules) { Object.defineProperty(chrome.declarativeNetRequest, \'updateDynamicRules\', { configurable: true, writable: true, value: globalThis.__dfOrigUpdateDynamicRules }); delete globalThis.__dfOrigUpdateDynamicRules; } true'); } catch { /* ignore */ }
+    }
+    await resetAll(ctx);
+  }
+}
+
+async function testXss(ctx) {
+  // 把真实攻击串写入五个设置页可见面：拾取选择器、自定义规则文本、日志 URL、
+  // 白名单条目、Consent rejectEvidence；另加一条审计 detail。写 storage 而不是只走
+  // 消息，是为了模拟持久化数据已损坏/被导入恶意值的最坏情况消息层仍会拒绝
+  // 非法 selector/域名，renderer 不能因此假定 storage 永远干净。
+  const P = Object.freeze({
+    picker: '<img src=x onerror=__xssHit=1 data-x=1>',
+    custom: '<script>__xssHit=2</script><i data-x=2></i>',
+    log: '"><svg onload=__xssHit=3 data-x=3>',
+    whitelist: '<img src=x onerror=__xssHit=4 data-x=4>',
+    consent: '"><svg onload=__xssHit=5 data-x=5>',
+    audit: '<script data-x=6>__xssHit=6</script>',
+  });
+  const attacks = Object.values(P);
+  const now = Date.now();
+  await resetAll(ctx);
+  await setStorage(ctx, {
+    pickerRules: [{
+      id: 'xss-picker', hostname: 'xss.test', selector: P.picker, url: null,
+      dnrRuleIds: [], expiresAt: null, dnrExpired: false, createdAt: now, active: true,
+    }],
+    customRules: [{
+      id: 'xss-custom', batchId: '', text: P.custom, dnrRuleIds: [],
+      createdAt: now, active: true, stale: false,
+    }],
+    customBatches: [],
+    whitelist: [P.whitelist],
+    logs: [{
+      timestamp: now, method: 'GET', type: 'xmlhttprequest', statusCode: 200, url: P.log,
+    }],
+    auditEvents: [{
+      id: 'aud_xss_probe', at: now, category: 'boundary', action: 'message_rejected', result: 'rejected',
+      site: 'xss.test', reason: P.audit, detail: { probe: P.audit },
+    }],
+    consentHistory: [{
+      id: 'xss-consent', pageHost: 'xss.test', mode: 'observe', status: 'ended',
+      startedAt: now - 1000, endedAt: now, endReason: 'ended',
+      rejectState: 'unconfirmed', rejectEvidence: P.consent, attemptCount: 1, findings: [],
+    }],
+  });
+  await sleep(500);
+
+  // hooks 必须在 options.js 之前运行；addScriptToEvaluateOnNewDocument + reload 才能覆盖
+  // 首次渲染路径，而不是只测后续 storage 变化。
+  await ctx.control.cdp.send('Page.enable');
+  const hook = `(() => {
+    window.__xssHit = false;
+    window.__xssMeta = { errors: [], alerts: 0, eventAttrs: [] };
+    window.alert = function (message) {
+      window.__xssHit = true;
+      window.__xssMeta.alerts += 1;
+    };
+    const priorOnError = window.onerror;
+    window.onerror = function (message, source, line, column, error) {
+      window.__xssHit = true;
+      window.__xssMeta.errors.push(String(message || error || 'error'));
+      return typeof priorOnError === 'function'
+        ? priorOnError.call(this, message, source, line, column, error)
+        : false;
+    };
+    const originalSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, value) {
+      if (/^on/i.test(String(name)) || /__xssHit/.test(String(value))) {
+        window.__xssHit = true;
+        window.__xssMeta.eventAttrs.push([String(name), String(value).slice(0, 160)]);
+      }
+      return originalSetAttribute.apply(this, arguments);
+    };
+  })();`;
+  await ctx.control.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: hook });
+  await ctx.control.cdp.send('Page.reload', { ignoreCache: true });
+  await waitUntil(async () => {
+    try { return (await ctlEval(ctx, 'document.readyState')) === 'complete'; } catch { return false; }
+  }, 15000);
+
+  const probeExpr = `(() => {
+    const text = document.body ? (document.body.innerText || '') : '';
+    const injected = Array.from(document.querySelectorAll('[data-x]')).map((el) => ({
+      tag: el.tagName, marker: el.getAttribute('data-x'),
+    }));
+    const consentTitles = Array.from(document.querySelectorAll('#consent-session-body [title]'))
+      .map((el) => el.getAttribute('title'));
+    return {
+      xssHit: window.__xssHit === true,
+      meta: window.__xssMeta || null,
+      injected,
+      consentTitles,
+      text,
+    };
+  })()`;
+  const probe = await waitUntil(async () => {
+    try {
+      const v = await ctlEval(ctx, probeExpr);
+      return attacks.every((p) => v.text.includes(p)) ? v : false;
+    } catch { return false; }
+  }, 15000, 200);
+  const got = probe || await ctlEval(ctx, probeExpr).catch(() => ({
+    xssHit: null, meta: null, injected: [], consentTitles: [], text: '',
+  }));
+  const text = typeof got.text === 'string' ? got.text : '';
+  const injectedMarkers = Array.isArray(got.injected) ? got.injected.map((x) => String(x.marker)) : [];
+  const visible = (p) => text.includes(p);
+  const clean = (marker) => got.xssHit === false && !injectedMarkers.includes(marker);
+  const evidence = (payload, marker) => ({
+    payload, textVisible: visible(payload), executionHit: got.xssHit,
+    injectedMarkers, hookMeta: got.meta,
+  });
+
+  record('XSS.1', '元素拾取选择器攻击串以文本呈现，且无脚本执行/DOM 注入',
+    clean('1') && visible(P.picker), evidence(P.picker, '1'));
+  record('XSS.2', '自定义规则文本攻击串以文本呈现，且无脚本执行/DOM 注入',
+    clean('2') && visible(P.custom), evidence(P.custom, '2'));
+  record('XSS.3', '日志 URL 攻击串以文本呈现，且无脚本执行/DOM 注入',
+    clean('3') && visible(P.log), evidence(P.log, '3'));
+  record('XSS.4', '白名单条目攻击串以文本呈现，且无脚本执行/DOM 注入',
+    clean('4') && visible(P.whitelist), evidence(P.whitelist, '4'));
+  record('XSS.5', 'Consent rejectEvidence 攻击串以文本呈现，title 属性完整且无执行',
+    clean('5') && visible(P.consent) &&
+      Array.isArray(got.consentTitles) && got.consentTitles.includes(P.consent),
+    { ...evidence(P.consent, '5'), consentTitles: got.consentTitles });
+  record('XSS.6', '审计 detail 攻击串以文本呈现，且无脚本执行/DOM 注入',
+    clean('6') && visible(P.audit), evidence(P.audit, '6'));
+
+  const classes = {
+    img: { payloads: [P.picker, P.whitelist], allVisible: visible(P.picker) && visible(P.whitelist) },
+    script: { payloads: [P.custom, P.audit], allVisible: visible(P.custom) && visible(P.audit) },
+    svg: { payloads: [P.log, P.consent], allVisible: visible(P.log) && visible(P.consent) },
+  };
+  record('XSS.7', '三类攻击串（img / script / svg）均可见且全局 __xssHit=false',
+    got.xssHit === false && injectedMarkers.length === 0 &&
+      Object.values(classes).every((c) => c.allVisible),
+    { classes, executionHit: got.xssHit, injectedMarkers, hookMeta: got.meta });
+}
+
 async function main() {
   const startedAt = new Date().toISOString();
   let server = null;
@@ -2706,7 +3602,7 @@ async function main() {
     const manifestVersion = await waitUntil(async () => {
       try {
         const v = await swCdp.eval('typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime.getManifest().version : ""');
-        return v === '2.8.1' ? v : false;
+        return v === EXPECTED_VERSION ? v : false;
       } catch { return false; }
     }, 10000, 200);
     record('SMOKE', '扩展 service worker 出现在 /json/list', !!manifestVersion, {
@@ -2724,10 +3620,20 @@ async function main() {
       await testConsent0(ctx);
     } else if (PHASE === 'consent1') {
       await testConsent1(ctx);
+      // 2.8.4：弹窗本页策略 + 站点策略导入/导出（单独一组，异常不吞掉已有结果）
+      try {
+        await testConsentPolicyUi(ctx);
+      } catch (e) {
+        record('P.crash', '本页策略/导入导出场景异常', false, { error: String(e), stack: e && e.stack }, e);
+      }
+    } else if (PHASE === 'consent2') {
+      await testConsentPolicyUi(ctx);
     } else if (PHASE === 'priority') {
       await testPriority(ctx);
     } else if (PHASE === 'f4') {
       await testF4MessageSource(ctx);
+    } else if (PHASE === 'corestatus') {
+      await testCoreRuleStatus(ctx);
     } else if (PHASE === 'sec') {
       for (const [group, fn] of [
         ['S1', testS1Tiers],
@@ -2743,6 +3649,8 @@ async function main() {
           record(group + '.crash', group + ' 场景异常', false, { error: String(e), stack: e && e.stack }, e);
         }
       }
+    } else if (PHASE === 'xss') {
+      await testXss(ctx);
     } else if (PHASE === 'all') {
       const tests = [
         ['A1', testA1],

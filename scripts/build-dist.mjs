@@ -451,6 +451,7 @@ if (doRelease) {
   fs.rmSync(RELEASE, { recursive: true, force: true });
   fs.mkdirSync(path.join(RELEASE, 'store'), { recursive: true });
   fs.mkdirSync(path.join(RELEASE, 'packages'), { recursive: true });
+  fs.mkdirSync(path.join(RELEASE, 'firefox'), { recursive: true });
   const sums = [];
   const summary = [];
   console.log('\n== release ==');
@@ -487,11 +488,24 @@ if (doRelease) {
     fs.writeFileSync(path.join(RELEASE, 'packages', pkgName), pkgBuf);
     sums.push([sha256(pkgBuf), `packages/${pkgName}`]);
     console.log(`  ${pkgName}（${kb(pkgBuf.length)}）${browser === 'firefox' ? (signedXpi ? '  含已签名 .xpi' : '  .xpi 未签名') : ''}`);
+
+    // 3) Firefox 解压目录 zip：根目录直接是 manifest.json，解压后可在 about:debugging 里选 manifest.json。
+    if (browser === 'firefox') {
+      const unpackedName = `domain-firewall-${ver}-firefox-unpacked.zip`;
+      const unpackedBuf = makeZip(r.entries);
+      fs.writeFileSync(path.join(RELEASE, 'firefox', unpackedName), unpackedBuf);
+      sums.push([sha256(unpackedBuf), `firefox/${unpackedName}`]);
+      console.log(`  firefox/${unpackedName}（${kb(unpackedBuf.length)}）`);
+    }
+
     summary.push({ browser, pkgName, storeName, size: pkgBuf.length, rules: r.info.rulesets, signedXpi: !!signedXpi, warnings: r.warnings });
   }
 
   fs.writeFileSync(path.join(RELEASE, 'SHA256SUMS.txt'),
     sums.map(([h, n]) => `${h}  ${n}`).join('\n') + '\n');
+  // 版本化校验清单使用扁平文件名，便于用户把清单与所有包放在同一目录后直接 sha256sum -c。
+  fs.writeFileSync(path.join(RELEASE, `SHA256SUMS-v${ver}.txt`),
+    sums.map(([h, n]) => `${h}  ${n.split('/').pop()}`).join('\n') + '\n');
 
   const allWarnings = [...new Set(summary.flatMap((s) => s.warnings))];
   const lines = [
@@ -501,7 +515,9 @@ if (doRelease) {
     '目录说明',
     '  store/      商店上传 / 提交签名用的纯扩展包（manifest.json 在 zip 根目录）',
     '  packages/   发给最终用户的整包：extension/ 扩展文件夹 + INSTALL.txt 安装说明',
-    '  SHA256SUMS.txt  以上所有 zip 的校验和（校验命令：Windows certutil -hashfile 文件 SHA256，',
+    '  firefox/    Firefox 解压目录 zip（about:debugging 临时加载用，根目录即 manifest.json）',
+    `  SHA256SUMS-v${ver}.txt  扁平文件名校验清单（与所有 zip 放在同一目录即可批量校验）`,
+    '  SHA256SUMS.txt  以上所有 zip 的带路径校验和（校验命令：Windows certutil -hashfile 文件 SHA256，',
     '                  macOS/Linux shasum -a 256 文件）',
     '',
     '各浏览器',
@@ -524,7 +540,7 @@ if (doRelease) {
     );
   }
   fs.writeFileSync(path.join(RELEASE, 'RELEASE.txt'), toWindowsText(lines.join('\n')));
-  console.log('  SHA256SUMS.txt、RELEASE.txt');
+  console.log(`  SHA256SUMS-v${ver}.txt、SHA256SUMS.txt、RELEASE.txt`);
 }
 
 console.log('\n完成。');

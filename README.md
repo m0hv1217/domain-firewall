@@ -1,4 +1,4 @@
-﻿<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
+<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
 # Domain Firewall
 
 > **以当前页面域名为基准的浏览器反向白名单防火墙。**
@@ -6,11 +6,13 @@
 
 📖 [English](README-EN.md) | 简体中文
 
-**版本：`2.8.1`（已发布）** · Chrome / Edge / Opera 包可下载；Firefox 签名待 AMO
+**版本：`2.8.7`（本地构建，待审核）**；已生成 Chrome / Edge / Opera / Firefox 本地构建包，Firefox 未签名包仅用于测试，公开分发需 AMO 签名
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
 [![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Opera%20%7C%20Firefox-lightgrey.svg)](docs/使用与安装.md)
+
+> **2.8.7 新增**：Firefox 162.0 真机能力矩阵扩到 7/7，新增元素拾取端到端（真实鼠标点击 -> 拾取浮层 -> `pickerRules` + DNR block -> 刷新后元素隐藏且同页对照元素不误伤）。本轮无产品代码改动，仅测试与文档；Chrome 全阶段与单元测试零回归。
 
 ---
 
@@ -18,8 +20,8 @@
 
 | 文档 | 内容 |
 |---|---|
-| [使用与安装](docs/使用与安装.md) | 功能、安装、Firefox AMO、下载校验、使用说明、已知限制、English quick start |
-| [开发与维护](docs/开发与维护.md) | 架构、规则/预算、安全策略、Consent/Privacy、构建、红线、常见坑、测试入口 |
+| [使用与安装](docs/使用与安装.md) | 功能、安装、Firefox 三种安装路径与能力矩阵、下载校验、使用说明、已知限制、English quick start |
+| [开发与维护](docs/开发与维护.md) | 架构、规则/预算、安全策略、威胁模型、Consent/Privacy、构建、红线、常见坑、测试入口 |
 | [发布与验收](docs/发布与验收.md) | 版本状态、构建/发布流程、测试矩阵、真实 CMP、GVL、变更记录、发布检查清单 |
 
 所有项目文档都在 [`docs/`](docs/) 下；根目录 README 只保留入口和项目概况。
@@ -53,9 +55,9 @@ npm run dist:chrome
 npm test
 ```
 
-- 安装：下载对应浏览器整包，解压后在扩展管理页加载 `extension/`；Firefox 2.8.1 需等 AMO 签名。
-- 当前公开版本：[Releases · v2.8.1](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.1)（上一版：[v2.8](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8)）
-- Firefox 2.8.1：manifest 已更新，仍需 AMO 签名后才分发；本次 2.8.1 发布包不含未签名 Firefox。
+- 安装：本地 2.8.7 包在 `release/packages/`，解压后在扩展管理页加载 `extension/`；公开版仍为 2.8.1，可从 GitHub Release 下载。
+- 当前公开版本：[Releases - v2.8.1](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.1)；本地 2.8.7 待审核，未推 GitHub。
+- Firefox 2.8.7：本地已构建含未签名 `.xpi` 的测试包，AMO 签名后才面向普通用户分发。
 
 详细步骤见 [使用与安装](docs/使用与安装.md)。
 
@@ -66,7 +68,9 @@ npm test
 - CMP 兼容性有限（不公开具体对象与逐项结果）：部分跨域 iframe 不支持、部分合成点击不被接受、部分实现有间歇性。
 - Consent 的 `confirmed` 只表示 CMP 横幅消失，不表示读取了 CMP 内部 consent state。
 - Privacy Intelligence 的 GVL 厂商映射为空，结论只能是“疑似”。
-- Firefox 2.8.1 待 AMO 审核/签名；未签名 `.xpi` 不分发。
+- Firefox 2.8.7 未签名包只用于测试；正式分发必须等 AMO 签名。
+- 弹窗「本页策略」只对 http(s) 页面生效（`chrome://`、扩展页会提示不支持且不写策略）；改完策略后已打开的页面需刷新才按新策略处理。
+- 站点策略 JSON 导入上限 200 条（单次与合并后都是），超限整体拒绝，存储不会只写一半。
 - 隔离拦当前标签页全部第三方请求，不豁免白名单/媒体；首次请求无法追回。
 - 媒体临时放行按“发起站点 + 目标域名”生效，不按标签页隔离：放行期间同一站点的其他标签页也会被放行；到期由后台回收，最多比到期时间晚约 30 秒。
 - 静音自动播放且用户还没操作过页面的媒体、尺寸很小或不可见的 `<video>` 不会触发媒体放行。标签页里别处的点击可兜底静音 `<video>`，但静音 `<audio>` 必须在音频所在 frame 自己发生真实点击或取消静音后才会放行。

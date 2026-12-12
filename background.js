@@ -108,6 +108,9 @@ let consentRestoreReady = null;
 
 const CONSENT_RULE_BASE = 1900200;
 const CONSENT_RULE_COUNT = 10000;
+// 2.8.4：弹窗"本页策略"可写的档位（与 ConsentPolicies.MODES 同集合）。
+// 空串 '' 是"继承默认"的哨兵值，含义是删除本站条目，不写进存储。
+const CONSENT_SETTABLE_MODES = Object.freeze(['ask', 'observe', 'quarantine', 'allow']);
 
 function consentQuarantineRuleId(tabId) {
   return CONSENT_RULE_BASE + (Math.abs(Number(tabId) || 0) % CONSENT_RULE_COUNT);
@@ -876,17 +879,43 @@ function isExtensionPageSender(sender) {
   return typeof sender.url === 'string' && sender.url.startsWith(EXTENSION_URL_PREFIX);
 }
 
-// 同一类型 60 秒内只记一次审计，免得被恶意脚本刷满审计环。
-const forbiddenAuditAt = new Map();
+// 非法来源审计按「消息类型 + 站点」限流：同一类型/站点 60 秒一条；
+// 键表最多 50 个，超出按最早插入淘汰，防止被大量伪造来源刷爆内存。
+// <audit-limiter-helper>
+function createMinuteKeyLimiter({ maxKeys = 50, windowMs = 60 * 1000 } = {}) {
+  const lastAt = new Map();
+  return {
+    shouldRecord(key, now = Date.now()) {
+      const k = String(key || 'unknown');
+      const prev = lastAt.get(k);
+      if (prev !== undefined) {
+        if (now - prev < windowMs) return false;
+        lastAt.set(k, now);
+        return true;
+      }
+      if (lastAt.size >= maxKeys) {
+        const oldest = lastAt.keys().next().value;
+        if (oldest !== undefined) lastAt.delete(oldest);
+      }
+      lastAt.set(k, now);
+      return true;
+    },
+    size() { return lastAt.size; },
+  };
+}
+function makeForbiddenAuditKey(type, site) {
+  return String(type || 'unknown') + '|' + (site || 'unknown');
+}
+// </audit-limiter-helper>
+const forbiddenAudit = createMinuteKeyLimiter({ maxKeys: 50, windowMs: 60 * 1000 });
 function auditForbiddenSender(type, sender) {
-  const key = auditText(type, 60);
-  const now = Date.now();
-  if (now - (forbiddenAuditAt.get(key) || 0) < 60 * 1000) return;
-  forbiddenAuditAt.set(key, now);
+  const site = hostFromSender(sender) || 'unknown';
+  const key = makeForbiddenAuditKey(type, site);
+  if (!forbiddenAudit.shouldRecord(key)) return;
   auditEvent({
     category: 'boundary', action: 'message_rejected', result: 'rejected',
-    site: hostFromSender(sender) || '', reason: 'forbidden_sender',
-    detail: { type: key, senderKind: sender && sender.tab ? 'tab' : 'extension' },
+    site: site === 'unknown' ? '' : site, reason: 'forbidden_sender',
+    detail: { type: auditText(type, 60), senderKind: sender && sender.tab ? 'tab' : 'extension' },
   });
 }
 
@@ -999,6 +1028,12 @@ let coreFailureCount = 0;
 let coreFailureLastReason = '';
 let coreStatusSynced = false;   // 本次 SW 唤醒后是否已经把“正常”状态同步给角标 / session
 
+function coreRuleStatusText(attempts) {
+  return attempts >= CORE_RETRY_MAX
+    ? '拦截规则未能生效，请重建规则'
+    : `拦截规则写入失败，正在重试（第 ${attempts}/${CORE_RETRY_MAX} 次）`;
+}
+
 function setActionBadge(text) {
   try {
     const action = chrome.action || chrome.browserAction;
@@ -1008,26 +1043,43 @@ function setActionBadge(text) {
   } catch { /* ignore */ }
 }
 
+function setActionTitle(title) {
+  try {
+    const action = chrome.action || chrome.browserAction;
+    if (!action || typeof action.setTitle !== 'function') return;
+    Promise.resolve(action.setTitle({ title })).catch(() => {});
+  } catch { /* ignore */ }
+}
+
 function reportCoreRuleFailure(reason) {
-  coreFailureCount += 1;
+  coreFailureCount = Math.min(CORE_RETRY_MAX, coreFailureCount + 1);
   coreStatusSynced = true;
   const text = String(reason || 'unknown').slice(0, 160);
   const changed = text !== coreFailureLastReason;
   coreFailureLastReason = text;
-  setActionBadge('!');
+  const exhausted = coreFailureCount >= CORE_RETRY_MAX;
+  const state = exhausted ? 'exhausted' : 'retrying';
+  const statusText = coreRuleStatusText(coreFailureCount);
+  setActionBadge(exhausted ? '\u00d7' : '!');
+  setActionTitle(statusText);
   try {
     Promise.resolve(chrome.storage.session.set({
-      [CORE_STATUS_KEY]: { ok: false, at: Date.now(), reason: text, attempts: coreFailureCount },
+      [CORE_STATUS_KEY]: {
+        ok: false, state, at: Date.now(), reason: text,
+        attempts: coreFailureCount, maxAttempts: CORE_RETRY_MAX,
+      },
     })).catch(() => {});
   } catch { /* ignore */ }
-  if (coreFailureCount === 1 || changed) {
+  if (coreFailureCount === 1 || changed || (exhausted && coreFailureCount === CORE_RETRY_MAX)) {
     auditEvent({
       category: 'maintenance', action: 'core_rule_failed', result: 'failed',
-      reason: text.slice(0, 120), detail: { attempts: coreFailureCount },
+      reason: text.slice(0, 120), detail: { attempts: coreFailureCount, state },
     });
   }
-  if (coreFailureCount < CORE_RETRY_MAX) {
+  if (!exhausted) {
     try { Promise.resolve(chrome.alarms.create(CORE_RETRY_ALARM, { delayInMinutes: 1 })).catch(() => {}); } catch { /* ignore */ }
+  } else {
+    try { Promise.resolve(chrome.alarms.clear(CORE_RETRY_ALARM)).catch(() => {}); } catch { /* ignore */ }
   }
 }
 
@@ -1038,6 +1090,7 @@ function reportCoreRuleOk() {
   coreFailureLastReason = '';
   coreStatusSynced = true;
   setActionBadge('');
+  setActionTitle('');
   try { Promise.resolve(chrome.storage.session.remove(CORE_STATUS_KEY)).catch(() => {}); } catch { /* ignore */ }
   try { Promise.resolve(chrome.alarms.clear(CORE_RETRY_ALARM)).catch(() => {}); } catch { /* ignore */ }
   if (recovered) auditEvent({ category: 'maintenance', action: 'core_rule_recovered', result: 'ok' });
@@ -1232,6 +1285,104 @@ function resolveConsentMode(pageHost) {
   if (!consentGuardEnabled || typeof ConsentPolicies === 'undefined') return 'ask';
   const entry = resolveConsentEntry(pageHost);
   return entry ? ConsentPolicies.normalizeMode(entry.mode) : consentDefaultMode;
+}
+
+// ============ 弹窗"本页策略"（2.8.4）============
+// 【信任边界】站点归属只按 tabId -> chrome.tabs.get(tabId) -> tab.url 推导。
+// 消息里自称的 host / hostname 一律不采信（与 cosmetic-get / picker-add 同一条纪律）。
+// 拿不到 http(s) 页面（chrome:// / edge:// / about: / 扩展页 / 无 url）就返回 bad_page 且不写存储。
+async function consentHostFromTabId(tabId) {
+  const n = Number(tabId);
+  if (!Number.isInteger(n) || n < 0) return { ok: false, error: 'bad_tab' };
+  let tab = null;
+  try { tab = await chrome.tabs.get(n); } catch { return { ok: false, error: 'no_tab' }; }
+  const raw = tab && typeof tab.url === 'string' ? tab.url : '';
+  if (!raw) return { ok: false, error: 'bad_page' };
+  let u = null;
+  try { u = new URL(raw); } catch { return { ok: false, error: 'bad_page' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: 'bad_page' };
+  const host = normalizeWhitelistEntry(u.hostname);
+  if (!host) return { ok: false, error: 'bad_page' };
+  return { ok: true, host, tabId: n };
+}
+
+// 生效策略快照。source：
+//   site    = 该 host 有自己的条目
+//   parent  = 命中了某个"含子域名"的父域条目（语义上仍是继承，不是本站自定义）
+//   default = 没有条目，完全继承默认策略
+function consentPolicySnapshot(host) {
+  const list = Array.isArray(consentPolicies) ? consentPolicies : [];
+  const exact = list.find((p) => p && p.host === host) || null;
+  const inherited = exact ? null : ConsentPolicies.resolvePolicyEntry(host, list);
+  const effective = exact || inherited;
+  return {
+    host,
+    enabled: consentGuardEnabled === true,
+    defaultMode: consentDefaultMode,
+    source: exact ? 'site' : (inherited ? 'parent' : 'default'),
+    mode: effective ? ConsentPolicies.normalizeMode(effective.mode) : consentDefaultMode,
+    exactMode: exact ? ConsentPolicies.normalizeMode(exact.mode) : null,
+    includeSubdomains: effective ? effective.includeSubdomains === true : false,
+    ttlMs: effective ? (Number(effective.ttlMs) || null) : null,
+    updatedAt: effective ? (Number(effective.updatedAt) || 0) : 0,
+  };
+}
+
+async function handleConsentPolicyCurrent(msg) {
+  const where = await consentHostFromTabId(msg.tabId);
+  if (!where.ok) return { ok: false, error: where.error };
+  if (typeof ConsentPolicies === 'undefined') return { ok: false, error: 'no_policy_api' };
+  await refreshConsentPolicies();
+  return { ok: true, tabId: where.tabId, ...consentPolicySnapshot(where.host) };
+}
+
+async function handleConsentPolicySet(msg) {
+  const where = await consentHostFromTabId(msg.tabId);
+  if (!where.ok) return { ok: false, error: where.error };
+  if (typeof ConsentPolicies === 'undefined') return { ok: false, error: 'no_policy_api' };
+  const mode = msg.mode;
+  const clear = mode === '';
+  if (!clear && !CONSENT_SETTABLE_MODES.includes(mode)) return { ok: false, error: 'bad_mode' };
+  await refreshConsentPolicies();
+  const existing = (consentPolicies || []).find((p) => p && p.host === where.host) || null;
+  // "继承默认"且本来就没有本站条目时什么都不做，避免无意义的写入。
+  if (clear && !existing) return { ok: true, tabId: where.tabId, ...consentPolicySnapshot(where.host) };
+  let next;
+  try {
+    if (clear) {
+      next = ConsentPolicies.removePolicy(consentPolicies, where.host);
+    } else {
+      // 只改档位：保留已有的"含子域名 / 会话时长"，避免弹窗一键改策略把范围重置掉。
+      next = ConsentPolicies.upsertPolicy(consentPolicies, {
+        host: where.host,
+        mode,
+        includeSubdomains: existing ? existing.includeSubdomains === true : false,
+        ttlMs: existing ? existing.ttlMs : undefined,
+      });
+    }
+  } catch (e) {
+    return { ok: false, error: 'invalid_policy' };
+  }
+  const validated = ConsentPolicies.validatePolicies(next);
+  if (!validated.ok) return { ok: false, error: 'invalid_policy', errors: validated.errors.slice(0, 3) };
+  try {
+    await chrome.storage.local.set({ [CONSENT_POLICIES_KEY]: validated.policies });
+  } catch (e) {
+    return { ok: false, error: 'write_failed' };
+  }
+  // 写穿缓存：不依赖 storage.onChanged 的时序，立即对后续 consent-session-start 生效。
+  consentPolicies = validated.policies;
+  consentPoliciesReady = Promise.resolve(consentPolicies);
+  auditEvent({
+    category: 'policy',
+    action: 'consent_policy_set',
+    result: clear ? 'cleared' : 'updated',
+    site: where.host,
+    host: where.host,
+    reason: clear ? 'inherit_default' : String(mode),
+    detail: { source: 'popup', tabId: where.tabId, total: validated.policies.length },
+  });
+  return { ok: true, tabId: where.tabId, ...consentPolicySnapshot(where.host) };
 }
 
 async function ensurePrivacyConfig() {
@@ -1824,6 +1975,13 @@ function validateMessageShape(type, msg) {
       if (msg.attempt !== undefined &&
           (!Number.isInteger(msg.attempt) || msg.attempt < 1 || msg.attempt > 10)) return 'attempt';
       return null;
+    case 'consent-policy-current':
+    case 'consent-policy-set': {
+      if (!Number.isInteger(msg.tabId) || msg.tabId < 0) return 'tabId';
+      if (msg.type === 'consent-policy-set' && msg.mode !== '' &&
+          !CONSENT_SETTABLE_MODES.includes(msg.mode)) return 'mode';
+      return null;
+    }
     case 'picker-list':
     case 'picker-config':
     case 'cosmetic-get':
@@ -1845,6 +2003,11 @@ function validateMessageShape(type, msg) {
     case 'media-session':
       return ['start', 'stop', 'heartbeat', 'ended', 'unload'].includes(msg.phase) ? null : 'phase';
     case 'media-hints':
+      // 2.8.4 回归修复：hosts 缺省 / 空数组都放行。
+      // "必须传数组"会把"没开会话时的 hints"和"不带 hosts 的调用方"判成消息非法，
+      // 但正确语义是让 handler 走 count:0 / ignored:true 分支，而不是 bad_message。
+      // 只有真的带了 hosts 才校验形状（数组、<=20 项、每项 1..253 字符串）。
+      if (msg.hosts === undefined || msg.hosts === null) return null;
       return Array.isArray(msg.hosts) && msg.hosts.length <= 20 &&
         msg.hosts.every(h => isStr(h, 1, 253)) ? null : 'hosts';
     case 'media-tab-interaction':
@@ -4191,6 +4354,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           mode: resolveConsentMode(host),
           ttlMs: entry ? entry.ttlMs : null,
         });
+      } else if (msg.type === 'consent-policy-current') {
+        sendResponse(await handleConsentPolicyCurrent(msg));
+      } else if (msg.type === 'consent-policy-set') {
+        sendResponse(await handleConsentPolicySet(msg));
       } else if (msg.type === 'consent-session-start') {
         await ensureConsentSessionsRestored();
         await refreshConsentPolicies();
@@ -4728,7 +4895,10 @@ chrome.webRequest.onErrorOccurred.addListener((details) => {
   if (streamingGateEnabled === false) return;
   if (!securityEnabled) return;
   if (!(details.tabId > 0)) return;
-  if (details.error !== 'net::ERR_BLOCKED_BY_CLIENT') return;
+  // Chromium 对 DNR block 报 net::ERR_BLOCKED_BY_CLIENT；Firefox 的 DNR block
+  // 实测报 NS_ERROR_ABORT。两者都只在下面的 media 扩展名/资源类型同步预筛之后
+  // 才进入媒体放行，避免把任意网络中断当成放行理由。
+  if (details.error !== 'net::ERR_BLOCKED_BY_CLIENT' && details.error !== 'NS_ERROR_ABORT') return;
   if (details.type !== 'media' && details.type !== 'xmlhttprequest' && details.type !== 'other') return;
   if (!MEDIA_URL_RE.test(details.url)) return;
   handleMediaGrantBlocked(details);

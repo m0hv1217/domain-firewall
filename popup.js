@@ -267,24 +267,82 @@ async function init() {
 
   const consentBtn = document.getElementById('consent-reject');
   const consentHint = document.getElementById('consent-policy');
-  const updateConsentHint = async () => {
-    if (!consentBtn || !consentHint) return;
-    let host = '';
-    try { host = currentTab && currentTab.url ? new URL(currentTab.url).hostname : ''; } catch { host = ''; }
-    const v = await chrome.storage.local.get({
-      consentGuardEnabled: false,
-      consentGuardDefaultMode: 'ask',
-      consentSitePolicies: [],
-    });
-    const mode = (typeof ConsentPolicies !== 'undefined')
-      ? ConsentPolicies.resolvePolicy(host, v.consentSitePolicies, v.consentGuardDefaultMode)
-      : 'ask';
-    const labels = { ask: '询问', observe: '纯观察', quarantine: '隔离', allow: '不自动处理' };
-    consentHint.textContent = v.consentGuardEnabled
-      ? `本页策略：${labels[mode] || mode}`
-      : '同意弹窗守卫未启用';
-  };
-  updateConsentHint();
+  const consentModeEl = document.getElementById('consent-page-policy');
+
+  // ---- 2.8.4：本页策略 ----
+  // 站点不由弹窗决定：只发 tabId，后台用 chrome.tabs.get(tabId).url 推导 host。
+  // 这样即使消息被改写（例如塞进 host:'victim.test'），也只能改真实页面所属站点。
+  const CONSENT_MODE_LABELS = { ask: '询问', observe: '纯观察', quarantine: '拒绝并隔离', allow: '不自动处理' };
+  const consentTabId = currentTab && Number.isInteger(currentTab.id) ? currentTab.id : null;
+  let consentPolicyBusy = false;
+
+  function describeConsentPolicy(res) {
+    if (!res || !res.ok) {
+      if (res && res.error === 'bad_page') return '此页面不支持设置（仅 http/https 网页）';
+      if (res && res.error === 'no_tab') return '当前标签页不可用';
+      return '无法读取本页策略';
+    }
+    if (res.enabled !== true) return '同意弹窗守卫未启用（' + (CONSENT_MODE_LABELS[res.mode] || res.mode) + '）';
+    const label = CONSENT_MODE_LABELS[res.mode] || res.mode;
+    if (res.source === 'site') return '本站自定义：' + label;
+    if (res.source === 'parent') return '本页策略：' + label + '（继承父域规则，非本站自定义）';
+    return '本页策略：' + label + '（继承默认，非本站自定义）';
+  }
+
+  async function refreshConsentPolicy() {
+    if (!consentHint) return;
+    if (consentTabId == null) {
+      if (consentModeEl) { consentModeEl.disabled = true; consentModeEl.value = ''; }
+      consentHint.textContent = '当前页面不可操作';
+      return;
+    }
+    let res = null;
+    try {
+      res = await chrome.runtime.sendMessage({ type: 'consent-policy-current', tabId: consentTabId });
+    } catch (e) {
+      res = { ok: false, error: String(e) };
+    }
+    if (consentModeEl) {
+      const blocked = !res || !res.ok;
+      consentModeEl.disabled = blocked || consentPolicyBusy;
+      // 下拉回显的是"本站配置"：有本站条目就显示它，否则显示"继承默认"。
+      // 实际生效档位（可能是继承默认/父域）由下面的 hint 文案说清楚，避免把继承值误当成已配置。
+      consentModeEl.value = (!blocked && res.source === 'site')
+        ? String(res.exactMode || res.mode || 'ask')
+        : '';
+    }
+    consentHint.textContent = describeConsentPolicy(res);
+    return res;
+  }
+
+  if (consentModeEl) {
+    consentModeEl.onchange = async () => {
+      if (consentTabId == null) return;
+      const nextMode = consentModeEl.value;   // '' = 继承默认（删除本站条目）
+      consentPolicyBusy = true;
+      consentModeEl.disabled = true;
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'consent-policy-set', tabId: consentTabId, mode: nextMode,
+        });
+        if (!res || !res.ok) {
+          showNotice('本页策略保存失败：' + ((res && (res.error === 'bad_page'
+            ? '此页面不支持设置（仅 http/https 网页）'
+            : res.error)) || '未知错误'));
+        } else if (nextMode === '') {
+          showNotice('已改为继承默认策略', 'ok');
+        } else {
+          showNotice('已保存本页策略：' + (CONSENT_MODE_LABELS[nextMode] || nextMode) + '（已打开的页面刷新后按新策略处理）', 'ok');
+        }
+      } catch (e) {
+        showNotice('本页策略保存失败：' + (e && e.message ? e.message : String(e)));
+      } finally {
+        consentPolicyBusy = false;
+        await refreshConsentPolicy();
+      }
+    };
+  }
+  await refreshConsentPolicy();
   const consentReport = document.getElementById('consent-report');
   const refreshConsentReport = async () => {
     if (!consentReport) return;
@@ -438,6 +496,9 @@ async function init() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     if (changes.mode) refreshStatus(changes.mode.newValue);
+    if (changes.consentSitePolicies || changes.consentGuardEnabled || changes.consentGuardDefaultMode) {
+      if (!consentPolicyBusy) refreshConsentPolicy();
+    }
     if (changes.whitelist) renderWhitelist(changes.whitelist.newValue || []);
     if (changes.advancedMode) advEl.checked = !!changes.advancedMode.newValue;
     if (changes.mediaGrants || changes.streamingGateEnabled || changes.securityEnabled) {

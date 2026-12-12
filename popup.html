@@ -418,6 +418,29 @@
       gap: 6px;
     }
     .add-row input { flex: 1; min-width: 0; }
+    .add-row select { flex: 1; min-width: 0; }
+    .add-row label { flex: 0 0 auto; }
+
+    /* ---------- 下拉框（2.8.4：本页同意策略） ---------- */
+    select {
+      font-family: inherit;
+      font-size: 12px;
+      padding: 6px 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--text);
+      cursor: pointer;
+      transition:
+        border-color var(--dur) var(--ease-standard),
+        box-shadow var(--dur) var(--ease-standard);
+    }
+    select:focus {
+      outline: none;
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px var(--brand-soft);
+    }
+    select:disabled { cursor: not-allowed; opacity: 0.6; }
 
     /* ---------- 输入框 ---------- */
     input[type="text"] {
@@ -468,6 +491,7 @@
     }
     .notice.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
     .notice.info  { background: var(--brand-soft);  color: var(--brand);  border-color: var(--brand); }
+    .notice.ok    { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
     .host-warning {
       margin-bottom: 10px;
       padding: 10px;
@@ -574,6 +598,18 @@
     <div class="divider"></div>
 
     <div class="section">
+      <!-- 2.8.4：本页同意策略。站点由后台按 tabId -> chrome.tabs.get -> tab.url 推导，
+           弹窗只负责发 tabId 和档位，消息内容里不带 host。 -->
+      <div class="add-row" style="margin-bottom:6px">
+        <label for="consent-page-policy" class="hint">本页策略</label>
+        <select id="consent-page-policy" aria-label="本页同意策略">
+          <option value="">继承默认</option>
+          <option value="ask">询问（不自动点）</option>
+          <option value="observe">纯观察</option>
+          <option value="quarantine">拒绝并隔离</option>
+          <option value="allow">不自动处理</option>
+        </select>
+      </div>
       <button id="consent-reject" class="btn-block">拒绝本页 Cookie / Vendor 弹窗</button>
       <div id="consent-policy" class="hint">同意弹窗守卫未启用</div>
       <div id="consent-report" class="hint"></div>
