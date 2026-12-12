@@ -55,9 +55,9 @@ npm run dist:chrome
 npm test
 ```
 
-- 安装：从 GitHub Release 下载 2.8.7 整包或商店包；Firefox 安装 AMO 上的已签名版本
-- 当前公开版本：[Releases - v2.8.7](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.7)；Firefox 待 AMO 签名后更新
-- Firefox 2.8.7：提交包与审核说明在 release/amo/，等 AMO 签名后即可对外
+- 安装：从 GitHub Release 下载 2.8.7 整包或商店包；Firefox 直接从 AMO 安装（已签名）：https://addons.mozilla.org/zh-CN/firefox/addon/domain-firewall/
+- 当前公开版本：[Releases - v2.8.7](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.7)；Firefox 已上架 AMO
+- Firefox 2.8.7：**已通过 AMO 审核并签名上架**（https://addons.mozilla.org/zh-CN/firefox/addon/domain-firewall/）；离线安装包见 Release 的 `domain-firewall-2.8.7-firefox-signed.xpi`（SHA256 `0af1c3c0ebac5a473f88645efee0e787568072c0d8fef35e292a071e12b9bd56`）
 
 详细步骤见 [使用与安装](docs/使用与安装.md)。
 
