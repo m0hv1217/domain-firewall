@@ -1,4 +1,4 @@
-<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
+﻿<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
 # Domain Firewall
 
 > **A reverse-allowlist browser firewall keyed to the current page origin.**
@@ -6,7 +6,7 @@
 
 📖 English | [简体中文](README.md)
 
-**Version: `2.8.1` (local release candidate)** · Chrome / Edge / Opera packages built; Firefox awaits AMO signing
+**Version: `2.8.1` (released)** · Chrome / Edge / Opera packages available; Firefox awaits AMO signing
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)

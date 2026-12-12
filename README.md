@@ -1,4 +1,4 @@
-<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
+﻿<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
 # Domain Firewall
 
 > **以当前页面域名为基准的浏览器反向白名单防火墙。**
@@ -6,7 +6,7 @@
 
 📖 [English](README-EN.md) | 简体中文
 
-**版本：`2.8.1`（本地待发布）** · Chrome / Edge / Opera 包已生成；Firefox 签名待 AMO
+**版本：`2.8.1`（已发布）** · Chrome / Edge / Opera 包可下载；Firefox 签名待 AMO
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
@@ -54,7 +54,7 @@ npm test
 ```
 
 - 安装：下载对应浏览器整包，解压后在扩展管理页加载 `extension/`；Firefox 2.8.1 需等 AMO 签名。
-- 当前公开版本：[Releases · v2.8](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8)
+- 当前公开版本：[Releases · v2.8.1](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.1)（上一版：[v2.8](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8)）
 - Firefox 2.8.1：manifest 已更新，仍需 AMO 签名后才分发；本次 2.8.1 发布包不含未签名 Firefox。
 
 详细步骤见 [使用与安装](docs/使用与安装.md)。
