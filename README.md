@@ -1,4 +1,4 @@
-<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
+﻿<img width="48" height="48" alt="icon48" src="https://github.com/user-attachments/assets/76f5e406-4cce-47ae-b2bd-0374c12ae73d" />
 # Domain Firewall
 
 > **以当前页面域名为基准的浏览器反向白名单防火墙。**
@@ -6,7 +6,7 @@
 
 📖 [English](README-EN.md) | 简体中文
 
-**版本：`2.8.7`（本地构建，待审核）**；已生成 Chrome / Edge / Opera / Firefox 本地构建包，Firefox 未签名包仅用于测试，公开分发需 AMO 签名
+**版本：`2.8.7`（已发布到 GitHub Release）**；Chrome / Edge / Opera 包在 Release 附件，Firefox 通过 AMO 分发已签名版本
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
@@ -55,9 +55,9 @@ npm run dist:chrome
 npm test
 ```
 
-- 安装：本地 2.8.7 包在 `release/packages/`，解压后在扩展管理页加载 `extension/`；公开版仍为 2.8.1，可从 GitHub Release 下载。
-- 当前公开版本：[Releases - v2.8.1](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.1)；本地 2.8.7 待审核，未推 GitHub。
-- Firefox 2.8.7：本地已构建含未签名 `.xpi` 的测试包，AMO 签名后才面向普通用户分发。
+- 安装：从 GitHub Release 下载 2.8.7 整包或商店包；Firefox 安装 AMO 上的已签名版本
+- 当前公开版本：[Releases - v2.8.7](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8.7)；Firefox 待 AMO 签名后更新
+- Firefox 2.8.7：提交包与审核说明在 release/amo/，等 AMO 签名后即可对外
 
 详细步骤见 [使用与安装](docs/使用与安装.md)。
 
