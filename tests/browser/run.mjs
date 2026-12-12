@@ -1,4 +1,4 @@
-// Domain Firewall 2.8  真机验收装置
+// Domain Firewall 2.8.1  真机验收装置
 // 用法：
 //   node tests/browser/run.mjs --extension dist/chrome
 //   node tests/browser/run.mjs --extension dist/chrome --repeat=5
@@ -282,6 +282,15 @@ async function closePage(browser, page) {
   try { await browser.send('Target.closeTarget', { targetId: page.targetId }); } catch { /* ignore */ }
 }
 
+// 由 CDP Input 产生 isTrusted=true 的真实点击；不要用 Runtime.evaluate 的 userGesture 代替。
+async function realClick(cdp, x = 20, y = 700) {
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1,
+  });
+}
 async function waitPageDone(page, timeoutMs = 25000) {
   const ok = await waitUntil(async () => {
     try { return (await page.cdp.eval('window.__dfTest && window.__dfTest.done === true')) === true; }
@@ -1011,6 +1020,19 @@ async function testA6(ctx) {
         core.condition.excludedRequestDomains.includes('frame.test'));
     }, 6000, 200);
     page = await openScenarioPage(ctx.browser, ctx.port, 'iframe');
+    // A6 的产品语义是本框无互动，但整个标签页已有真实用户互动。
+    // 自动化夹具同样必须像真人一样先产生一次 isTrusted 输入；这里用 CDP 派发真实鼠标
+    // pressed/released（不是 Runtime.evaluate 的 userGesture 捷径），再等消息写入后台。
+    // 点击坐标选页面左下空白处，避开随后创建的 iframe。
+    const clickX = 20;
+    const clickY = 700;
+    await page.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed', x: clickX, y: clickY, button: 'left', buttons: 1, clickCount: 1,
+    });
+    await page.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', x: clickX, y: clickY, button: 'left', buttons: 0, clickCount: 1,
+    });
+    await sleep(500);
     const got = await waitUntil(async () => {
       const gs = await getGrants(ctx);
       return gs.find((g) => g.host === 'cdn-a6.test' && g.state === 'active');
@@ -1018,7 +1040,7 @@ async function testA6(ctx) {
     const rules = await getRules(ctx);
     const allow = rules.find((r) => r.action && r.action.type === 'allow' && r.condition &&
       Array.isArray(r.condition.requestDomains) && r.condition.requestDomains.includes('cdn-a6.test'));
-    record('A6', 'iframe 内播放器同样建立会话并放行媒体 host',
+    record('A6', 'iframe 内静音 <video> 借标签页激活建立会话并放行媒体 host',
       !!got && !!allow && allow.condition.initiatorDomains.includes('frame.test'), { grant: got || null, allow: allow || null });
   } finally {
     await closePage(ctx.browser, page);
@@ -1029,13 +1051,18 @@ async function testA6(ctx) {
   page = null;
   try {
     page = await openScenarioPage(ctx.browser, ctx.port, 'audio');
+    // 音频不能用标签页级激活兜底；正例必须在本 frame 里产生真实点击，再验证静音音频仍可放行。
+    await sleep(100);
+    await realClick(page.cdp, 20, 700);
+    const frameActivated = await waitUntil(() => page.cdp.eval(
+      'navigator.userActivation && navigator.userActivation.hasBeenActive === true'), 3000, 100);
     const t = await waitPageDone(page);
     const gs = await getGrants(ctx);
     const grant = gs.find((g) => g.host === 'cdn-a6b.test' && g.state === 'active');
     const m4a = t && t.results ? t.results.m4a : null;
     record('A6b', '<audio> 播放触发会话，.m4a 分片成功放行',
-      !!grant && !!(m4a && m4a.ok && m4a.status === 200 && m4a.bytes > 0), {
-      grant: grant || null, m4a, results: t && t.results,
+      !!frameActivated && !!grant && !!(m4a && m4a.ok && m4a.status === 200 && m4a.bytes > 0), {
+      frameActivated: !!frameActivated, grant: grant || null, m4a, results: t && t.results,
     });
   } finally {
     await closePage(ctx.browser, page);
@@ -2136,6 +2163,59 @@ async function testA9(ctx) {
     await closePage(ctx.browser, page2);
     await sleep(800);
   }
+
+  // ---- A9.4 静音 <audio> 不得借用标签页级激活
+  // 顶层已发生真实点击，但静音音频在跨域 iframe 内；iframe 自己没有互动。
+  // 视频允许标签页级激活兜底，音频必须仍有声或本框互动，因此这里应全程拒绝。
+  await resetAll(ctx);
+  let page3 = null;
+  try {
+    await ctlEval(ctx, 'chrome.storage.session.set({ tabActivation: {} })');
+    await setStorage(ctx, { whitelist: ['frame.test'] });
+    await waitUntil(async () => {
+      const rules = await getRules(ctx);
+      const core = rules.find((r) => r.id === 1);
+      return !!(core && core.condition && Array.isArray(core.condition.excludedRequestDomains) &&
+        core.condition.excludedRequestDomains.includes('frame.test'));
+    }, 6000, 200);
+    page3 = await openScenarioPage(ctx.browser, ctx.port, 'iframeaudio');
+    await sleep(100);
+    await realClick(page3.cdp, 20, 700);
+    const activation = await waitUntil(async () => {
+      const v = await ctlEval(ctx, 'chrome.storage.session.get({ tabActivation: {} })');
+      const m = v && v.tabActivation;
+      return m && typeof m === 'object' && Object.keys(m).length > 0 ? m : false;
+    }, 5000, 200);
+    const frameMsg = await waitUntil(async () => {
+      try {
+        const msgs = await page3.cdp.eval('window.__dfTest && window.__dfTest.iframeMessages || []');
+        return Array.isArray(msgs) ? msgs.find((m) => m && m.scenario === 'silentaudio') || false : false;
+      } catch { return false; }
+    }, 15000, 200);
+    // 给 onErrorOccurred -> 媒体队列一次机会；如果静音音频被误当成可信，此时应能看到会话/规则。
+    await sleep(1800);
+    const sessRaw = await ctlEval(ctx, 'chrome.storage.session.get({ mediaSessions: {} })');
+    const sessions = (sessRaw && sessRaw.mediaSessions) || {};
+    const rules = await getRules(ctx);
+    const allow = rules.filter((r) => r.action && r.action.type === 'allow' &&
+      r.condition && Array.isArray(r.condition.requestDomains) &&
+      r.condition.requestDomains.includes('cdn-audio.test'));
+    const grants = await getGrants(ctx);
+    const grant = grants.filter((g) => g.host === 'cdn-audio.test');
+    const fails = failuresByUrl(page3.events, 'cdn-audio.test:' + PORT + '/media/playlist.m3u8');
+    const inner = frameMsg && frameMsg.results ? frameMsg.results.silent_playlist : null;
+    record('A9.4', '静音 <audio> 在仅标签页激活的跨域 frame 中不建会话、不放行',
+      !!activation && !!frameMsg && frameMsg.userActivation &&
+      frameMsg.userActivation.hasBeenActive === false && !!inner && inner.ok === false &&
+      Object.keys(sessions).length === 0 && allow.length === 0 && grant.length === 0 &&
+      (hasBlocked(fails) || !!inner.error), {
+        activation, frameMessage: frameMsg, sessions, allow, grant,
+        failures: fails.map((f) => f.errorText),
+      });
+  } finally {
+    await closePage(ctx.browser, page3);
+    await sleep(800);
+  }
 }
 
 // ============ 2.8 S1–S6：安全策略 / 审计 / 信任边界 ============
@@ -2626,7 +2706,7 @@ async function main() {
     const manifestVersion = await waitUntil(async () => {
       try {
         const v = await swCdp.eval('typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime.getManifest().version : ""');
-        return v === '2.8' ? v : false;
+        return v === '2.8.1' ? v : false;
       } catch { return false; }
     }, 10000, 200);
     record('SMOKE', '扩展 service worker 出现在 /json/list', !!manifestVersion, {

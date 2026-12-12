@@ -83,14 +83,37 @@ function isPickableUrl(url) {
 // ============ 提示（替代 alert）============
 // 弹窗里的 alert() 在不同浏览器里表现不一致（Firefox 的弹窗里可能被吞掉），改用页内提示。
 let noticeTimer = null;
-function showNotice(text, kind = 'error') {
+function showNotice(text, kind = 'error', sticky = false) {
   const el = document.getElementById('notice');
   if (!el) return;
   el.textContent = text;
   el.className = 'notice ' + kind;
   el.hidden = false;
-  if (noticeTimer) clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { el.hidden = true; }, 9000);
+  if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
+  if (!sticky) noticeTimer = setTimeout(() => { el.hidden = true; }, 9000);
+}
+
+// ============ 防火墙规则状态（2.8-H） ============
+// 后台写 CORE 规则失败时会把状态放进 storage.session；这里常驻提示，不自动消失。
+let coreNoticeShown = false;
+async function refreshCoreStatus() {
+  const el = document.getElementById('notice');
+  if (!el) return;
+  let status = null;
+  try {
+    const v = await chrome.storage.session.get({ coreRuleStatus: null });
+    status = v.coreRuleStatus;
+  } catch { return; }
+  if (status && status.ok === false) {
+    coreNoticeShown = true;
+    showNotice(
+      '防火墙规则没有写入成功，当前可能没有在拦截（' + String(status.reason || '未知原因').slice(0, 80) + '）。' +
+      '后台已自动重试 ' + (status.attempts || 1) + ' 次；也可以在上方重新选择一次模式再试。',
+      'error', true);
+  } else if (coreNoticeShown) {
+    coreNoticeShown = false;
+    el.hidden = true;
+  }
 }
 
 // ============ 站点访问权限 ============
@@ -317,6 +340,7 @@ async function init() {
 
   await refreshMediaSummary(currentTab);
   await loadSecuritySummary();
+  await refreshCoreStatus();
 
   // 缺少"所有网站"访问权限时给出提示与授权入口
   await refreshHostWarning();
@@ -428,6 +452,7 @@ async function init() {
     chrome.storage.session.onChanged.addListener((changes) => {
       if (changes && changes.mediaOffers) refreshMediaSummary(currentTab);
       if (changes && changes.consentActiveSessions) refreshConsentReport();
+      if (changes && changes.coreRuleStatus) refreshCoreStatus();
     });
   } catch { /* 老版本浏览器没有 storage.session */ }
 }

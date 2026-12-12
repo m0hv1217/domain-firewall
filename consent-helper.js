@@ -59,19 +59,34 @@
 
   // 只把“像同意横幅”的通用按钮当候选：dialog / aria-modal，或 class/id 含
   // cookie|consent|gdpr|cmp|privacy。fixed/sticky 本身不算——普通吸顶导航也可能固定定位。
-  function inConsentSurface(el) {
+  // 向上最多找 SURFACE_MAX_DEPTH 层，并且不把 <html> / <body> 当横幅容器：
+  // 页面级的 class（page-privacy、has-cookie-banner）会让整页所有按钮都成为候选，
+  // 页面上任何一个文字是 Decline / Reject / Deny 的按钮都会被误点。
+  const SURFACE_MAX_DEPTH = 10;
+
+  function isSurfaceNode(node) {
+    try {
+      if (node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true') return true;
+      const token = ((node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')).toLowerCase();
+      return /(cookie|consent|gdpr|cmp|privacy)/.test(token);
+    } catch { return false; }
+  }
+
+  // 返回离按钮最近的“横幅容器”；没有（或先碰到 <html> / <body>）返回 null。
+  function findSurface(el) {
     let node = el;
-    while (node) {
+    for (let depth = 0; node && depth < SURFACE_MAX_DEPTH; depth++) {
       if (node.nodeType === 1) {
-        try {
-          if (node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true') return true;
-          const token = ((node.id || '') + ' ' + (typeof node.className === 'string' ? node.className : '')).toLowerCase();
-          if (/(cookie|consent|gdpr|cmp|privacy)/.test(token)) return true;
-        } catch { /* ignore */ }
+        if (node === document.documentElement || node === document.body) return null;
+        if (isSurfaceNode(node)) return node;
       }
       node = parentOrHost(node);
     }
-    return false;
+    return null;
+  }
+
+  function inConsentSurface(el) {
+    return !!findSurface(el);
   }
 
   function candidates() {
@@ -146,11 +161,14 @@
     return false;
   }
 
-  async function verifyAcceptance(clickedEl) {
+  // surfaceEl：被点按钮所在的横幅容器（可能为 null，比如已知 CMP 的按钮没有匹配到通用容器）。
+  // 通用候选只看“按钮消失”会把“点完弹出新弹窗”误判成成功，所以容器也必须消失。
+  async function verifyAcceptance(clickedEl, surfaceEl) {
     const deadline = Date.now() + VERIFY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       const gone = !clickedEl || !clickedEl.isConnected || !visible(clickedEl);
-      if (gone && !anyCmpBannerVisible()) {
+      const surfaceGone = !surfaceEl || !surfaceEl.isConnected || !visible(surfaceEl);
+      if (gone && surfaceGone && !anyCmpBannerVisible()) {
         return { state: 'confirmed', evidence: 'banner_hidden' };
       }
       await sleep(VERIFY_POLL_MS);
@@ -197,6 +215,7 @@
     if (!hit) {
       return { ok: false, error: 'reject_button_not_found', candidates: list.length, openedPreferences, state: st.state };
     }
+    const surface = findSurface(hit.el);   // 点击前先记下容器，点完它可能已经被移除
     try {
       hit.el.click();
     } catch (e) {
@@ -222,7 +241,7 @@
     }
     st.sessionId = session.id;
 
-    const verdict = await verifyAcceptance(hit.el);
+    const verdict = await verifyAcceptance(hit.el, surface);
     st.state = verdict.state;
     st.evidence = verdict.evidence;
     const verify = await sendMessage({
@@ -280,11 +299,23 @@
     autoRun().catch(() => {});
   }
 
+  // popup 的消息会发给本标签页的所有 frame，而 sendResponse 只有第一个生效：
+  //   - 子 frame 里没找到按钮就不回复；
+  //   - 顶层 frame 找不到时多等一会儿，给子 frame（例如 CMP 自己的 iframe）留出点击并回复的时间，
+  //     免得顶层抢先把“未找到”报给用户。
+  const NOT_FOUND_GRACE_MS = 3000;
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== 'consent-reject') return;
+    const top = isTopFrame();
     reject()
-      .then((res) => sendResponse(res))
-      .catch((e) => sendResponse({ ok: false, error: String(e).slice(0, 300) }));
+      .then(async (res) => {
+        if (res && res.ok === false && res.error === 'reject_button_not_found') {
+          if (!top) return;
+          await sleep(NOT_FOUND_GRACE_MS);
+        }
+        sendResponse(res);
+      })
+      .catch((e) => { if (top) sendResponse({ ok: false, error: String(e).slice(0, 300) }); });
     return true;
   });
 })();

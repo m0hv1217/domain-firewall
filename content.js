@@ -2,26 +2,89 @@
   if (window.__dfContentLoaded) return;
   window.__dfContentLoaded = true;
 
-  console.log('[Domain Firewall] content script 已加载 @', location.hostname);
+  // 顶层页面首次出现可信用户操作时，只向后台上报一次这个标签页已被用户激活。
+  // 内嵌跨域播放器自己的 navigator.userActivation 不会继承这次操作，因此由后台按 tabId
+  // 保存并供 media-observer.js 查询；这里不采信脚本合成事件。
+  let mediaTabInteractionReported = false;
+  function reportMediaTabInteraction(event) {
+    if (mediaTabInteractionReported || !event || event.isTrusted !== true) return;
+    mediaTabInteractionReported = true;
+    try {
+      const p = chrome.runtime.sendMessage({ type: 'media-tab-interaction' });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* 扩展上下文失效时静默 */ }
+  }
+  for (const type of ['pointerdown', 'keydown', 'click']) {
+    window.addEventListener(type, reportMediaTabInteraction, { capture: true, passive: true });
+  }
 
   // ============================================================================
   // Cosmetic
   // ============================================================================
-  let styleEl = null;
+  // 隐藏规则用 constructable stylesheet + document.adoptedStyleSheets 注入：
+  //   - 页面 DOM 里没有任何 <style> 元素，页面脚本无法借此探测到扩展；
+  //   - 不受页面 CSP 对内联 <style> 的限制；
+  //   - 逐条 insertRule：选择器里夹带的 "}" 之类会让该条被浏览器拒绝，不可能借此注入别的 CSS。
+  // 不支持 adoptedStyleSheets 的环境才回退到 <style> 元素，并且没有规则时不创建。
+  let cosmeticSelectors = [];
+  let cosmeticSheet = null;
+  let fallbackStyleEl = null;
 
-  function getStyleHost() {
-    return document.head || document.documentElement;
+  function isUsableSelector(sel) {
+    if (typeof sel !== 'string') return false;
+    const s = sel.trim();
+    if (!s || s.length > 2048) return false;
+    if (/[{};<\u0000-\u001f]|\/\*|\*\//.test(s)) return false;
+    try { document.createDocumentFragment().querySelector(s); } catch { return false; }
+    return true;
   }
 
-  function ensureStyle() {
-    if (styleEl && styleEl.isConnected) return styleEl;
-    const host = getStyleHost();
-    if (!host) return null;
-    styleEl = document.createElement('style');
-    styleEl.id = '__df_cosmetic_style';
-    styleEl.setAttribute('type', 'text/css');
-    host.appendChild(styleEl);
-    return styleEl;
+  function renderWithAdoptedSheet(rules) {
+    try {
+      if (typeof CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in document)) return false;
+      if (!rules.length && !cosmeticSheet) return true;   // 没有规则：什么都不创建
+      if (!cosmeticSheet) cosmeticSheet = new CSSStyleSheet();
+      while (cosmeticSheet.cssRules.length) cosmeticSheet.deleteRule(0);
+      for (const r of rules) {
+        try { cosmeticSheet.insertRule(r, cosmeticSheet.cssRules.length); } catch { /* 非法条目直接丢弃 */ }
+      }
+      const list = Array.from(document.adoptedStyleSheets);
+      if (!list.includes(cosmeticSheet)) document.adoptedStyleSheets = [...list, cosmeticSheet];
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function renderWithStyleElement(rules) {
+    if (!rules.length) {
+      if (fallbackStyleEl && fallbackStyleEl.isConnected) fallbackStyleEl.remove();
+      fallbackStyleEl = null;
+      return;
+    }
+    if (!fallbackStyleEl || !fallbackStyleEl.isConnected) {
+      const host = document.head || document.documentElement;
+      if (!host) return;
+      fallbackStyleEl = document.createElement('style');
+      host.appendChild(fallbackStyleEl);
+    }
+    fallbackStyleEl.textContent = rules.join('\n');
+  }
+
+  function renderCosmetic() {
+    const rules = cosmeticSelectors.map(s => `${s} { display: none !important; }`);
+    if (renderWithAdoptedSheet(rules)) {
+      if (fallbackStyleEl) renderWithStyleElement([]);
+      return;
+    }
+    renderWithStyleElement(rules);
+  }
+
+  function addCosmeticSelector(sel) {
+    if (!isUsableSelector(sel)) return;
+    const s = sel.trim();
+    if (!cosmeticSelectors.includes(s)) cosmeticSelectors.push(s);
+    renderCosmetic();
   }
 
   async function loadCosmetic() {
@@ -31,12 +94,10 @@
         hostname: location.hostname,
       });
       const rules = (res && res.rules) || [];
-      const css = rules
-        .filter(r => r && r.active && r.selector)
-        .map(r => `${String(r.selector).trim()} { display: none !important; }`)
-        .join('\n');
-      const el = ensureStyle();
-      if (el) el.textContent = css;
+      cosmeticSelectors = rules
+        .filter(r => r && r.active && isUsableSelector(r.selector))
+        .map(r => String(r.selector).trim());
+      renderCosmetic();
     } catch { /* 扩展上下文失效 / SW 未就绪 */ }
   }
 
@@ -453,8 +514,9 @@
     // 网络拦截只在高级模式下生效：没开时直接禁用勾选框并说明，免得"勾了却没效果"
     const netInput = panel.querySelector('#__df_net');
     if (netInput) {
-      chrome.storage.local.get({ advancedMode: false }).then(v => {
-        if (v.advancedMode || !netInput.isConnected) return;
+      // 内容脚本不直接读 storage，开关由后台代读。
+      chrome.runtime.sendMessage({ type: 'picker-config' }).then(v => {
+        if ((v && v.advancedMode === true) || !netInput.isConnected) return;
         netInput.disabled = true;
         netInput.checked = false;
         const note = document.createElement('div');
@@ -498,12 +560,7 @@
       const netEl = panel.querySelector('#__df_net');
       const includeNet = !!(netEl && netEl.checked);
 
-      const current = styleEl && styleEl.isConnected ? styleEl.textContent : '';
-      const nextCss = current
-        ? current + '\n' + `${sel} { display: none !important; }`
-        : `${sel} { display: none !important; }`;
-      const el = ensureStyle();
-      if (el) el.textContent = nextCss;
+      addCosmeticSelector(sel);
 
       stopPicker();
 

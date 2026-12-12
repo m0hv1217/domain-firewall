@@ -8,7 +8,7 @@
 //   4. 对外导出（挂到 self）：
 //        ensureBudgetReady, getBudgetLedger, resetBudgetLedger, getBudgetSnapshot,
 //        admitAndApplyInternal, inferPoolFromId, analyzeRules,
-//        POOL_ID_RANGES, DEFAULT_BUDGET_CONFIG, normalizeBudgetConfig
+//        POOL_ID_RANGES, DEFAULT_BUDGET_CONFIG, normalizeBudgetConfig, budgetConfigProblems
 //
 // 依赖：chrome.storage.local、chrome.declarativeNetRequest
 
@@ -18,13 +18,23 @@
   // ============================================================================
   // 配额上限（Chrome 121+；低版本为 5000，本文件以 30k 为准做份额计算）
   // ============================================================================
-  const MAX_DYNAMIC_RULES = 30000;
-  const MAX_UNSAFE_DYNAMIC_RULES = 5000;
-  const MAX_REGEX_RULES = 1000;
+  // 优先读浏览器自己报告的上限（Chrome 121+ 为 30000 / 5000 / 1000；Firefox 等其他实现可能更小），
+  // 读不到才用后面的默认值。
+  function readApiLimit(name, fallback) {
+    try {
+      const v = chrome.declarativeNetRequest[name];
+      if (Number.isFinite(v) && v > 0) return v;
+    } catch { /* 没有 chrome（单元测试）或该实现没有这个常量 */ }
+    return fallback;
+  }
+  const MAX_DYNAMIC_RULES = readApiLimit('MAX_NUMBER_OF_DYNAMIC_RULES', 30000);
+  const MAX_UNSAFE_DYNAMIC_RULES = readApiLimit('MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES', 5000);
+  const MAX_REGEX_RULES = readApiLimit('MAX_NUMBER_OF_REGEX_RULES', 1000);
 
   // ============================================================================
   // ID 分段（对账的唯一依据）
   // ============================================================================
+  // 2000000–2999999 保留未用：落在这个区间的动态规则不会被任何池计入账本。
   const POOL_ID_RANGES = {
     CORE:      { min: 1,       max: 999999 },
     CUSTOM:    { min: 1000000, max: 1999999 },
@@ -51,38 +61,55 @@
     return JSON.parse(JSON.stringify(DEFAULT_BUDGET_CONFIG));
   }
 
-  function clamp01(v) {
-    return Math.max(0, Math.min(1, Number(v)));
-  }
-
   /**
-   * 规范化用户配置：
-   *   - null/非法 → 默认
-   *   - 缺失字段 → 用默认
+   * 规范化用户配置，同时收集问题（供审计 / 日志）：
+   *   - null/undefined → 默认（不算问题）
+   *   - 缺失字段 / null / 空串 → 用默认
+   *   - 非数字 → 用该字段的默认值（以前 NaN 会让 softCap 变成 NaN，该池永远准入）
    *   - share/regexShare 越界 → clamp 到 [0, 1]
    *   - RESERVE.share < 5% → clamp 到 5%
-   *   - 总和 > 1.001 → 回退默认
+   *   - share 总和或 regexShare 总和 > 1.001 → 回退整套默认
    */
-  function normalizeBudgetConfig(raw) {
-    if (!raw || typeof raw !== 'object') return deepCloneDefault();
+  function normalizeInternal(raw) {
+    const problems = [];
+    if (raw == null) return { config: deepCloneDefault(), problems };
+    if (typeof raw !== 'object') return { config: deepCloneDefault(), problems: ['not_an_object'] };
 
     const out = {};
-    let total = 0;
-
     for (const k of Object.keys(DEFAULT_BUDGET_CONFIG)) {
       const v = raw[k] && typeof raw[k] === 'object' ? raw[k] : {};
       const d = DEFAULT_BUDGET_CONFIG[k];
-      const share = v.share === undefined ? d.share : clamp01(v.share);
-      const regexShare = v.regexShare === undefined ? d.regexShare : clamp01(v.regexShare);
-      out[k] = { share, regexShare };
+      const pick = (f) => {
+        const x = v[f];
+        if (x == null || x === '') return d[f];
+        const n = Number(x);
+        if (!Number.isFinite(n)) { problems.push(`${k}.${f}:not_a_number`); return d[f]; }
+        if (n < 0 || n > 1) problems.push(`${k}.${f}:out_of_range`);
+        return Math.max(0, Math.min(1, n));
+      };
+      out[k] = { share: pick('share'), regexShare: pick('regexShare') };
     }
 
-    if (out.RESERVE.share < RESERVE_MIN_SHARE) out.RESERVE.share = RESERVE_MIN_SHARE;
+    if (out.RESERVE.share < RESERVE_MIN_SHARE) {
+      problems.push('RESERVE.share:below_minimum');
+      out.RESERVE.share = RESERVE_MIN_SHARE;
+    }
 
-    for (const k of Object.keys(out)) total += out[k].share;
-    if (total > 1.001) return deepCloneDefault();
+    let total = 0;
+    let regexTotal = 0;
+    for (const k of Object.keys(out)) { total += out[k].share; regexTotal += out[k].regexShare; }
+    if (total > 1.001) { problems.push('share_sum_exceeds_1'); return { config: deepCloneDefault(), problems }; }
+    if (regexTotal > 1.001) { problems.push('regex_share_sum_exceeds_1'); return { config: deepCloneDefault(), problems }; }
+    return { config: out, problems };
+  }
 
-    return out;
+  function normalizeBudgetConfig(raw) {
+    return normalizeInternal(raw).config;
+  }
+
+  /** 返回配置里被修正或整体回退的原因列表；空数组表示配置原样可用。 */
+  function budgetConfigProblems(raw) {
+    return normalizeInternal(raw).problems;
   }
 
   // ============================================================================
@@ -309,17 +336,13 @@
 
   async function initBudgetLedger() {
     const { budgetConfig } = await chrome.storage.local.get({ budgetConfig: null });
-    const config = normalizeBudgetConfig(budgetConfig);
+    const { config, problems } = normalizeInternal(budgetConfig);
+    if (problems.length) console.warn('[Domain Firewall] 预算配置有问题，已修正/回退:', problems.join(', '));
     const ledger = new BudgetLedger(config);
 
-    let rules = [];
-    try {
-      rules = await chrome.declarativeNetRequest.getDynamicRules();
-    } catch (e) {
-      // 以空状态启动：后续写入时 DNR 自身会做最终的错误检查
-      console.error('[Domain Firewall] getDynamicRules 失败，账本以空状态启动', e);
-      rules = [];
-    }
+    // 读不到现有规则就不能凭空建账本：空账本会少算已占用的额度，之后的准入会放过头。
+    // 直接抛出，ensureBudgetReady 会清掉缓存，下一次调用时重试。
+    const rules = await chrome.declarativeNetRequest.getDynamicRules();
 
     for (const r of rules) ledger.commitExisting(r);
 
@@ -417,6 +440,7 @@
   global.POOL_ID_RANGES = POOL_ID_RANGES;
   global.DEFAULT_BUDGET_CONFIG = DEFAULT_BUDGET_CONFIG;
   global.normalizeBudgetConfig = normalizeBudgetConfig;
+  global.budgetConfigProblems = budgetConfigProblems;
   global.inferPoolFromId = inferPoolFromId;
   global.analyzeRules = analyzeRules;
 

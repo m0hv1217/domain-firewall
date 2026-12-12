@@ -1,4 +1,4 @@
-// Domain Firewall 2.8  浏览器验收用本地 HTTP 服务
+// Domain Firewall 2.8.1  浏览器验收用本地 HTTP 服务
 // 单进程按 Host 头区分 page.test / frame.test / cdn*.test；只监听 127.0.0.1。
 // 这个文件不会进成品包（scripts/build-dist.mjs 的 FORBIDDEN 会拒绝 tests/）。
 import http from 'node:http';
@@ -60,7 +60,7 @@ function pageHtml(scenario, host) {
   const s = JSON.stringify(scenario);
   return `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>DF 2.8 test  ${scenario}</title></head>
+<head><meta charset="utf-8"><title>DF 2.8.1 test  ${scenario}</title></head>
 <body>
 <h1>Domain Firewall test: ${scenario}</h1>
 <div id="hide-me">hide me</div>
@@ -68,6 +68,12 @@ ${scenario === 'consent' || scenario === 'consent-stuck' || scenario === 'consen
 <audio id="tone" src="${base}/tone.wav" preload="auto" loop></audio>
 <script>
 window.__dfTest = { scenario: ${s}, results: {}, actions: [], errors: [] };
+window.addEventListener('message', (event) => {
+  const data = event && event.data;
+  if (!data || data.source !== 'df-test') return;
+  if (!Array.isArray(window.__dfTest.iframeMessages)) window.__dfTest.iframeMessages = [];
+  window.__dfTest.iframeMessages.push(data);
+});
 document.addEventListener('DOMContentLoaded', () => {
   const b = document.getElementById('cmp-reject');
   if (b) b.addEventListener('click', () => {
@@ -132,6 +138,23 @@ async function playTone(){
     return false;
   }
 }
+// A6 的跨域 iframe 正例必须用 <video>：静音音频不得借用标签页级激活。
+async function playMutedVideo(){
+  try {
+    const v = document.createElement('video');
+    v.muted = true; v.loop = true; v.preload = 'auto'; v.playsInline = true;
+    v.style.cssText = 'width:640px;height:360px;display:block;background:#000';
+    v.src = '${base}/tone.wav';
+    document.body.appendChild(v);
+    await v.play();
+    window.__dfTest.actions.push('video-play');
+    return true;
+  } catch (e) {
+    window.__dfTest.actions.push('video-play-failed');
+    window.__dfTest.errors.push('video-play: ' + String(e));
+    return false;
+  }
+}
 // 直接由 <video> 发起的媒体文件请求（resourceType=media），用于验证严格档位只放行 media 的情形。
 function tryVideo(host, label, timeoutMs){
   return new Promise((resolve) => {
@@ -187,13 +210,25 @@ async function runScenario(){
       document.body.appendChild(f);
       window.__dfTest.actions.push('iframe-added');
     } else if (sc === 'iframeinner') {
-      await playTone(); await sleep(500);
+      await playMutedVideo(); await sleep(500);
       await dfRetryFetch('http://cdn-a6.test:${PORT}/media/playlist.m3u8', 'playlist');
+
+    } else if (sc === 'iframeaudio') {
+      // A9.4：顶层真实点击只产生标签页激活；静音音频在跨域 iframe 内且本框无互动。
+      const f = document.createElement('iframe');
+      f.src = 'http://frame.test:${PORT}/iframe.html?scenario=silentaudio';
+      f.style.width = '640px'; f.style.height = '360px';
+      document.body.appendChild(f);
+      window.__dfTest.actions.push('audio-iframe-added');
     } else if (sc === 'audio') {
       await playTone(); await sleep(500);
       await dfRetryFetch('http://cdn-a6b.test:${PORT}/media/playlist.m3u8', 'playlist');
       await sleep(200);
       await dfFetch('http://cdn-a6b.test:${PORT}/media/audio.m4a', 'm4a');
+    } else if (sc === 'silentaudio') {
+      // 静音音频真实播放；本框没有任何用户互动，只有顶层标签页被点击。
+      await playTone(); await sleep(500);
+      await dfFetch('http://cdn-audio.test:${PORT}/media/playlist.m3u8', 'silent_playlist');
     } else if (sc === 'picker') {
       await playTone(); await sleep(500);
       await dfFetch('http://cdn-a7a.test:${PORT}/media/picker-lock.m3u8', 'picker_first');
@@ -277,6 +312,22 @@ async function runScenario(){
     window.__dfTest.errors.push(String(e));
     window.__dfTest.done = true;
   }
+  window.__dfTest.userActivation = {
+    hasBeenActive: !!(navigator.userActivation && navigator.userActivation.hasBeenActive),
+    isActive: !!(navigator.userActivation && navigator.userActivation.isActive)
+  };
+  try {
+    if (parent !== window) {
+      parent.postMessage({
+        source: 'df-test',
+        scenario: sc,
+        results: window.__dfTest.results,
+        actions: window.__dfTest.actions,
+        errors: window.__dfTest.errors,
+        userActivation: window.__dfTest.userActivation
+      }, '*');
+    }
+  } catch {}
 }
 </script>
 </body>

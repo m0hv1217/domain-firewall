@@ -24,12 +24,24 @@ if (typeof BudgetLedger === 'undefined') {
   console.error('[Domain Firewall] budget-manager.js 未加载：Firefox 需要把它列在 manifest 的 background.scripts 里，并排在 background.js 之前');
 }
 
+// 内容脚本跑在任意网页里：只要它能读写 storage.local，就能绕过消息闸门直接改白名单 / 模式 / 安全档位。
+// 这里把 storage 限制为只有扩展自己的页面和后台可访问（Chromium 102+）；
+// Firefox 没有这个方法时静默跳过。内容脚本已不再读取 storage（改为通过消息取配置）。
+try {
+  if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.setAccessLevel === 'function') {
+    const p = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    if (p && typeof p.catch === 'function') p.catch((e) => console.warn('[Domain Firewall] 限制 storage 访问级别失败', e));
+  }
+} catch (e) { console.warn('[Domain Firewall] 限制 storage 访问级别失败', e); }
+
 // ============ 常量 ============
 const RULE_ID = 1; // CORE：唯一的防火墙拦截规则
 const MAX_LOGS = 800;
 const MAX_BODY_CHARS = 8000;
-const LOG_FLUSH_DELAY_MS = 100;
-const LOG_FLUSH_MAX = 50;
+// 每次 flush 都是“读出全部日志 → 追加 → 整体写回”（最多 MAX_LOGS 条），所以不能太频繁；
+// onSuspend 会再 flush 一次，SW 被回收前不会丢。
+const LOG_FLUSH_DELAY_MS = 1000;
+const LOG_FLUSH_MAX = 200;
 
 const SWEEP_ALARM_NAME = 'df-transient-sweep';
 const SWEEP_INTERVAL_MIN = 5;
@@ -263,6 +275,7 @@ async function persistConsentSessionsNow() {
   } catch (e) {
     console.warn('[Domain Firewall] 保存同意会话状态失败', e);
   }
+  scheduleExpiryAlarm();
 }
 
 async function restoreConsentSessions() {
@@ -349,6 +362,18 @@ async function finishConsentSession(sessionId, reason = 'ended') {
   return session;
 }
 
+// Chromium 72+：Cookie / Referer 等请求头和 Set-Cookie 响应头，只有在 extraInfoSpec 里带上
+// 'extraHeaders' 才会出现在 webRequest 事件里。Firefox 没有这个枚举，按特性检测，缺失就不加。
+// 记录日志时 Cookie / Set-Cookie 的值仍由 redactHeaders 遮蔽；同意观察器只取头名称。
+function withExtraHeaders(base, optionsName) {
+  const spec = base.slice();
+  try {
+    const opts = chrome.webRequest && chrome.webRequest[optionsName];
+    if (opts && opts.EXTRA_HEADERS) spec.push(opts.EXTRA_HEADERS);
+  } catch { /* ignore */ }
+  return spec;
+}
+
 function stopConsentObserver(sessionId) {
   const handler = consentObservers.get(sessionId);
   if (!handler) return;
@@ -382,7 +407,7 @@ function startConsentObserver(session) {
     chrome.webRequest.onBeforeSendHeaders.addListener(
       handler,
       { urls: ['<all_urls>'], tabId: session.tabId },
-      ['requestHeaders'],
+      withExtraHeaders(['requestHeaders'], 'OnBeforeSendHeadersOptions'),
     );
     consentObservers.set(session.id, handler);
   } catch (e) {
@@ -469,6 +494,9 @@ function effectiveMediaTtlMs() {
 }
 
 function clampMediaTtlOverride(raw) {
+  // 没有覆盖值时必须返回 null（使用档位表里的 TTL）。Number(null) 是 0、是有限数，
+  // 不先排除的话会被夹到 10 秒下限，所有档位的空闲 TTL 都会被悄悄改成 10 秒。
+  if (raw == null || raw === '') return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
   return Math.max(MEDIA_TTL_OVERRIDE_MIN_MS, Math.min(MEDIA_TTL_OVERRIDE_MAX_MS, n));
@@ -520,10 +548,21 @@ function stableValue(v) {
   return JSON.stringify(v === undefined ? null : v);
 }
 
-const internalWrites = new Map(); // storage key -> 最近一次内部写入的稳定值
+// storage key -> 最近 5 秒内内部写入过的稳定值集合。
+// 以前每个 key 只记最近一次：连续两次快速写入时，第一次的 onChanged 事件对不上号，
+// 会被当成外部写入，用旧快照覆盖内存缓存（丢掉两次写入之间的修改）；旧的 5 秒定时器还会误删新标记。
+const internalWrites = new Map();
 function markInternalWrite(key, value) {
-  internalWrites.set(key, stableValue(value));
-  setTimeout(() => { internalWrites.delete(key); }, 5000);
+  const sv = stableValue(value);
+  let marks = internalWrites.get(key);
+  if (!marks) { marks = new Set(); internalWrites.set(key, marks); }
+  marks.add(sv);
+  setTimeout(() => {
+    const cur = internalWrites.get(key);
+    if (!cur) return;
+    cur.delete(sv);
+    if (!cur.size) internalWrites.delete(key);
+  }, 5000);
 }
 async function setInternal(obj) {
   for (const [k, v] of Object.entries(obj)) markInternalWrite(k, v);
@@ -719,9 +758,10 @@ function ensureSecurityConfig() {
 }
 
 // ---- 记录模式的隐私开关（storage 键；保存前始终做脱敏）----
-// recordRequestBody：是否保存请求体。默认值集中在这里，想默认关闭改成 false 即可。
+// recordRequestBody：是否保存请求体。默认关闭；README 的隐私声明依赖这个默认值，
+// 要改成默认开启，必须同步修改两份 README 的隐私一节。
 // redactUrl：是否遮掉 URL 查询参数里的敏感值（token / code / key ...），默认开启。
-const RECORD_BODY_DEFAULT = true;
+const RECORD_BODY_DEFAULT = false;
 let recordBodyEnabled = null; // null = 尚未读到，按"不保存"处理（失败关闭）
 let redactUrlEnabled = true;  // 未读到时按"遮"处理（失败关闭）
 
@@ -773,6 +813,24 @@ function normalizeWhitelistEntry(raw) {
   return s;
 }
 
+/**
+ * 白名单专用校验，比 normalizeWhitelistEntry 更严。
+ * 白名单条目会进 DNR 的 excludedRequestDomains，含义是“不拦这个域名及其全部子域名”，
+ * 所以单标签（com）和公共后缀（co.uk、github.io）必须拒绝，否则等于放行整个后缀。
+ * 页面主机名、媒体域名等场景仍用 normalizeWhitelistEntry（localhost 之类的单标签主机在那里是合法的）。
+ * psl.js 没加载时只做“至少含一个点”的检查，不去清空用户已有的白名单。
+ */
+function normalizeWhitelistDomain(raw) {
+  const s = normalizeWhitelistEntry(raw);
+  if (!s || !s.includes('.')) return null;
+  if (typeof getRootDomain === 'function') {
+    let root = null;
+    try { root = getRootDomain(s); } catch { root = null; }
+    if (root === null) return null;
+  }
+  return s;
+}
+
 function hostMatches(ruleHost, pageHost) {
   if (!ruleHost || !pageHost) return false;
   const r = String(ruleHost).toLowerCase();
@@ -796,6 +854,40 @@ function hostFromSender(sender) {
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
     return normalizeWhitelistEntry(u.hostname);
   } catch { return null; }
+}
+
+// ============ 发送方分级（2.8-H） ============
+// 内容脚本跑在任意网页里，它的 sender.id 同样是本扩展，所以只校验 sender.id 区分不开。
+// 这里再按 sender.url 是否落在扩展自己的 origin 下分级：
+//   - 扩展页（popup / options）：可以发全部消息类型；
+//   - 内容脚本：只允许下面这几种“页面侧本来就要发”的消息，其余（清审计、导入规则、手动放行等）一律拒绝。
+const EXTENSION_URL_PREFIX = (() => {
+  try { return chrome.runtime.getURL(''); } catch { return ''; }
+})();
+const CONTENT_SCRIPT_MESSAGE_TYPES = new Set([
+  'cosmetic-get', 'picker-add', 'picker-config',
+  'media-session', 'media-hints',
+  'media-tab-interaction', 'media-tab-activated',
+  'consent-policy-get', 'consent-session-start', 'consent-session-verify',
+]);
+
+function isExtensionPageSender(sender) {
+  if (!sender || !EXTENSION_URL_PREFIX) return false;
+  return typeof sender.url === 'string' && sender.url.startsWith(EXTENSION_URL_PREFIX);
+}
+
+// 同一类型 60 秒内只记一次审计，免得被恶意脚本刷满审计环。
+const forbiddenAuditAt = new Map();
+function auditForbiddenSender(type, sender) {
+  const key = auditText(type, 60);
+  const now = Date.now();
+  if (now - (forbiddenAuditAt.get(key) || 0) < 60 * 1000) return;
+  forbiddenAuditAt.set(key, now);
+  auditEvent({
+    category: 'boundary', action: 'message_rejected', result: 'rejected',
+    site: hostFromSender(sender) || '', reason: 'forbidden_sender',
+    detail: { type: key, senderKind: sender && sender.tab ? 'tab' : 'extension' },
+  });
 }
 
 // ============ 队列 ============
@@ -839,7 +931,7 @@ async function buildFirewallRulesPayload() {
 
   const allowed = new Set();
   for (const w of Array.isArray(whitelist) ? whitelist : []) {
-    const d = normalizeWhitelistEntry(w);
+    const d = normalizeWhitelistDomain(w);   // 写规则前再校验一次：存储可能在修复之前就被直接写入
     if (d) allowed.add(d);
   }
 
@@ -895,6 +987,62 @@ function sameRules(a, b) {
   return ka.every((x, i) => x === kb[i]);
 }
 
+// ============ CORE 规则状态（2.8-H） ============
+// 防火墙规则没写进去，等于实际上没在拦截；以前失败只打 console，用户完全看不出来。
+// 现在：记审计、图标角标显示 "!"、状态放进 storage.session 供弹窗显示，并安排有限次重试。
+// 注意：这些函数会在 dnrQueue 任务内部被调用，所以只能做轻量的状态记录，
+// 不能调用 scheduleRulesUpdate / applyMode（重试交给 alarm，在队列外触发）。
+const CORE_STATUS_KEY = 'coreRuleStatus';
+const CORE_RETRY_ALARM = 'df-core-retry';
+const CORE_RETRY_MAX = 5;
+let coreFailureCount = 0;
+let coreFailureLastReason = '';
+let coreStatusSynced = false;   // 本次 SW 唤醒后是否已经把“正常”状态同步给角标 / session
+
+function setActionBadge(text) {
+  try {
+    const action = chrome.action || chrome.browserAction;
+    if (!action) return;
+    Promise.resolve(action.setBadgeText({ text })).catch(() => {});
+    if (text) Promise.resolve(action.setBadgeBackgroundColor({ color: '#C62828' })).catch(() => {});
+  } catch { /* ignore */ }
+}
+
+function reportCoreRuleFailure(reason) {
+  coreFailureCount += 1;
+  coreStatusSynced = true;
+  const text = String(reason || 'unknown').slice(0, 160);
+  const changed = text !== coreFailureLastReason;
+  coreFailureLastReason = text;
+  setActionBadge('!');
+  try {
+    Promise.resolve(chrome.storage.session.set({
+      [CORE_STATUS_KEY]: { ok: false, at: Date.now(), reason: text, attempts: coreFailureCount },
+    })).catch(() => {});
+  } catch { /* ignore */ }
+  if (coreFailureCount === 1 || changed) {
+    auditEvent({
+      category: 'maintenance', action: 'core_rule_failed', result: 'failed',
+      reason: text.slice(0, 120), detail: { attempts: coreFailureCount },
+    });
+  }
+  if (coreFailureCount < CORE_RETRY_MAX) {
+    try { Promise.resolve(chrome.alarms.create(CORE_RETRY_ALARM, { delayInMinutes: 1 })).catch(() => {}); } catch { /* ignore */ }
+  }
+}
+
+function reportCoreRuleOk() {
+  if (coreStatusSynced && coreFailureCount === 0) return;
+  const recovered = coreFailureCount > 0;
+  coreFailureCount = 0;
+  coreFailureLastReason = '';
+  coreStatusSynced = true;
+  setActionBadge('');
+  try { Promise.resolve(chrome.storage.session.remove(CORE_STATUS_KEY)).catch(() => {}); } catch { /* ignore */ }
+  try { Promise.resolve(chrome.alarms.clear(CORE_RETRY_ALARM)).catch(() => {}); } catch { /* ignore */ }
+  if (recovered) auditEvent({ category: 'maintenance', action: 'core_rule_recovered', result: 'ok' });
+}
+
 async function updateFirewallRulesInternal() {
   try {
     await ensureBudgetReady();
@@ -903,13 +1051,15 @@ async function updateFirewallRulesInternal() {
     // 规则没变就不写：每次 updateDynamicRules 浏览器都会重建整个动态规则集
     // （CUSTOM 规则多时很重），而 SW 每次唤醒都会走到这里。
     const existing = await getExistingFirewallRules();
-    if (sameRules(existing, payload.addRules)) return;
+    if (sameRules(existing, payload.addRules)) { reportCoreRuleOk(); return; }
 
     const res = await admitAndApplyInternal('CORE', payload);
     if (!res.ok) {
       console.warn('[Domain Firewall] CORE 规则被预算拒绝:', res.reason);
+      reportCoreRuleFailure('budget_rejected: ' + res.reason);
       return;
     }
+    reportCoreRuleOk();
     const rule = payload.addRules[0];
     if (rule) {
       const wl = rule.condition.excludedRequestDomains || [];
@@ -919,6 +1069,7 @@ async function updateFirewallRulesInternal() {
     }
   } catch (e) {
     console.error('[Domain Firewall] 更新规则失败', e);
+    reportCoreRuleFailure(e && e.message ? e.message : String(e));
   }
 }
 
@@ -1148,6 +1299,14 @@ async function ensurePrivacyData() {
   return privacyDataReady;
 }
 
+// 统一整理：过滤非法项 → 最新的在前 → 只留最新的 PRIVACY_MAX_FINDINGS 条。
+function trimPrivacyFindings(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter(isValidPrivacyFinding)
+    .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
+    .slice(0, PRIVACY_MAX_FINDINGS);
+}
+
 function isValidPrivacyFinding(f) {
   if (!f || typeof f !== 'object') return false;
   if (!privacyEngineReady()) return false;
@@ -1164,8 +1323,7 @@ function isValidPrivacyFinding(f) {
 async function ensurePrivacyFindings() {
   if (!privacyFindingsReady) {
     privacyFindingsReady = chrome.storage.local.get({ [PRIVACY_FINDINGS_KEY]: [] }).then(v => {
-      const list = Array.isArray(v[PRIVACY_FINDINGS_KEY]) ? v[PRIVACY_FINDINGS_KEY] : [];
-      privacyFindings = list.filter(isValidPrivacyFinding).slice(-PRIVACY_MAX_FINDINGS);
+      privacyFindings = trimPrivacyFindings(v[PRIVACY_FINDINGS_KEY]);
       return privacyFindings;
     }).catch(e => {
       console.warn('[Domain Firewall] 读取隐私发现失败，按空处理', e);
@@ -1223,11 +1381,10 @@ async function privacyObserve(details) {
     privacyFindings[existingIndex] = PrivacyEngine.mergeFinding(privacyFindings[existingIndex], finding);
   } else {
     privacyFindings.push(PrivacyEngine.mergeFinding(null, finding));
-    if (privacyFindings.length > PRIVACY_MAX_FINDINGS) {
-      privacyFindings.splice(0, privacyFindings.length - PRIVACY_MAX_FINDINGS);
-    }
   }
+  // 先按时间降序排序，再截掉尾部（最旧的）；顺序反过来会把最新的发现删掉。
   privacyFindings.sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+  if (privacyFindings.length > PRIVACY_MAX_FINDINGS) privacyFindings.length = PRIVACY_MAX_FINDINGS;
   schedulePrivacyFlush();
 }
 
@@ -1282,7 +1439,7 @@ function validateStoredStateInternal(raw) {
       let dropped = 0;
       for (const item of raw.whitelist.slice(0, 5000)) {
         if (typeof item !== 'string') { dropped++; continue; }
-        const d = normalizeWhitelistEntry(item);
+        const d = normalizeWhitelistDomain(item);
         if (!d) { dropped++; continue; }
         if (seen.has(d)) { dropped++; continue; }
         seen.add(d); out.push(d);
@@ -1316,7 +1473,7 @@ function validateStoredStateInternal(raw) {
       for (const r of raw.pickerRules.slice(0, 5000)) {
         if (!isPlainObject(r) || !isStr(r.id, 1, 120)) { dropped++; continue; }
         const hostname = normalizeWhitelistEntry(r.hostname);
-        if (!hostname || !isStr(r.selector, 1, 2048)) { dropped++; continue; }
+        if (!hostname || !isSafeSelectorText(r.selector)) { dropped++; continue; }
         const rec = {
           id: r.id,
           hostname,
@@ -1504,6 +1661,9 @@ function validateStoredState() {
       ]);
       const { patch, remove, repairs } = validateStoredStateInternal(raw);
       if (Object.keys(patch).length) await setInternal(patch);
+      // 修复写入属于内部写入，不会触发缓存替换；这里手动同步，免得下一次保存把旧数据写回去。
+      if (Array.isArray(patch.mediaGrants)) mediaGrantsCache = patch.mediaGrants;
+      if (Array.isArray(patch.auditEvents)) auditCache = patch.auditEvents;
       if (remove.length) {
         try { await removeInternal(remove); } catch (e) {
           console.warn('[Domain Firewall] 移除非法设置失败', e);
@@ -1639,10 +1799,15 @@ function reconcileRulesAndState(source = 'manual') {
 }
 
 // ---- 消息形状白名单 ----
+// 选择器会被内容脚本拼进 CSS：含 { } ; 注释符、尖括号或控制字符的值不可能是合法的单个选择器，直接拒绝。
+function isSafeSelectorText(s) {
+  return isStr(s, 1, 2048) && !/[{};<\u0000-\u001f]|\/\*|\*\//.test(s);
+}
+
 function validateMessageShape(type, msg) {
   switch (type) {
     case 'picker-add':
-      return isStr(msg.selector, 1, 2048) && (msg.url == null || isHttpUrlString(msg.url))
+      return isSafeSelectorText(msg.selector) && (msg.url == null || isHttpUrlString(msg.url))
         ? null : 'selector_or_url';
     case 'picker-remove':
       return isStr(msg.id, 1, 200) ? null : 'id';
@@ -1660,6 +1825,7 @@ function validateMessageShape(type, msg) {
           (!Number.isInteger(msg.attempt) || msg.attempt < 1 || msg.attempt > 10)) return 'attempt';
       return null;
     case 'picker-list':
+    case 'picker-config':
     case 'cosmetic-get':
     case 'budget-snapshot':
     case 'sweep-now':
@@ -1681,6 +1847,9 @@ function validateMessageShape(type, msg) {
     case 'media-hints':
       return Array.isArray(msg.hosts) && msg.hosts.length <= 20 &&
         msg.hosts.every(h => isStr(h, 1, 253)) ? null : 'hosts';
+    case 'media-tab-interaction':
+    case 'media-tab-activated':
+      return null;
     case 'media-grants-revoke': {
       const hasAll = msg.all === true;
       const hasGrant = isStr(msg.grantId, 1, 200);
@@ -1720,6 +1889,8 @@ function validateMessageShape(type, msg) {
     const MEDIA_SESSION_KEY = 'mediaSessions';
     const MEDIA_GRANTS_KEY = 'mediaGrants';
     const MEDIA_OFFERS_KEY = 'mediaOffers';
+    // 顶层页面真实互动记录：tabId -> Date.now()。只写 storage.session，关闭浏览器即清空。
+    const MEDIA_TAB_ACTIVATION_KEY = 'tabActivation';
     const STREAMING_GATE_KEY = 'streamingGateEnabled';
     const MEDIA_GRANT_TTL_KEY = 'mediaGrantTtlMs';   // 仅 QA / 调试覆盖；设置页不再暴露
     const MEDIA_MAX_GRANTS = 200;
@@ -1911,7 +2082,8 @@ function validateMessageShape(type, msg) {
         mediaGrantsSaveTimer = null;
       }
       mediaGrantsDirty = false;
-      await chrome.storage.local.set({ [MEDIA_GRANTS_KEY]: mediaGrantsCache });
+      await setInternal({ [MEDIA_GRANTS_KEY]: mediaGrantsCache });
+      scheduleExpiryAlarm();
     }
 
     function scheduleMediaGrantsPersist() {
@@ -2612,6 +2784,81 @@ function validateMessageShape(type, msg) {
       }
     }
 
+    // 页面侧心跳间隔：默认 60 秒；当前档位的 TTL 更短时取 TTL/2，保证心跳早于空闲回收。
+    // 随 media-session 的响应下发，media-observer.js 不再读取 storage。
+    function mediaHeartbeatMs() {
+      const ttl = Number(effectiveMediaTtlMs());
+      if (!Number.isFinite(ttl) || ttl <= 0) return 60 * 1000;
+      return Math.max(1000, Math.min(60 * 1000, Math.floor(ttl / 2)));
+    }
+
+    function normalizeTabActivationMap(raw) {
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+
+    function pruneTabActivationMap(raw, now, ttlMs) {
+      let changed = false;
+      for (const [key, at] of Object.entries(raw)) {
+        const ts = Number(at);
+        if (!Number.isFinite(ts) || ts <= 0 || now - ts > ttlMs) {
+          delete raw[key];
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    async function handleMediaTabInteractionMessage(_msg, sender) {
+      const tabId = sender && sender.tab && sender.tab.id;
+      const frameId = Number.isInteger(sender && sender.frameId) ? sender.frameId : 0;
+      if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, error: 'no_tab' };
+      if (frameId !== 0) return { ok: false, error: 'bad_frame' };
+      await ensureStreamingConfig();
+      if (!streamingGateEnabled || !securityEnabled) return { ok: true, stored: false };
+      const now = Date.now();
+      const ttlMs = effectiveMediaTtlMs();
+      const v = await chrome.storage.session.get({ [MEDIA_TAB_ACTIVATION_KEY]: {} });
+      const raw = normalizeTabActivationMap(v[MEDIA_TAB_ACTIVATION_KEY]);
+      pruneTabActivationMap(raw, now, ttlMs);
+      raw[String(tabId)] = now;
+      await chrome.storage.session.set({ [MEDIA_TAB_ACTIVATION_KEY]: raw });
+      return { ok: true, stored: true };
+    }
+
+    async function handleMediaTabActivatedMessage(_msg, sender) {
+      const tabId = sender && sender.tab && sender.tab.id;
+      if (!Number.isInteger(tabId) || tabId < 0) return { ok: false, error: 'no_tab' };
+      await ensureStreamingConfig();
+      if (!streamingGateEnabled || !securityEnabled) return { ok: true, activated: false };
+      await ensureMediaStateLoaded();
+      const now = Date.now();
+      const ttlMs = effectiveMediaTtlMs();
+      const v = await chrome.storage.session.get({ [MEDIA_TAB_ACTIVATION_KEY]: {} });
+      const raw = normalizeTabActivationMap(v[MEDIA_TAB_ACTIVATION_KEY]);
+      const at = Number(raw[String(tabId)]);
+      const activationFresh = Number.isFinite(at) && at > 0 && now - at <= ttlMs;
+      // 已有真实播放会话时也视为标签页已激活；会话和激活记录都过期才失败关闭。
+      const session = mediaSessions.get(tabId);
+      const sessionFresh = !!(session && now - Number(session.lastActivityAt || 0) <= ttlMs);
+      let changed = pruneTabActivationMap(raw, now, ttlMs);
+      if (Number.isFinite(at) && !activationFresh && raw[String(tabId)] !== undefined) {
+        delete raw[String(tabId)];
+        changed = true;
+      }
+      if (changed) await chrome.storage.session.set({ [MEDIA_TAB_ACTIVATION_KEY]: raw });
+      return { ok: true, activated: activationFresh || sessionFresh };
+    }
+
+    async function clearMediaTabActivation(tabId) {
+      try {
+        const v = await chrome.storage.session.get({ [MEDIA_TAB_ACTIVATION_KEY]: {} });
+        const raw = normalizeTabActivationMap(v[MEDIA_TAB_ACTIVATION_KEY]);
+        if (raw[String(tabId)] === undefined) return;
+        delete raw[String(tabId)];
+        await chrome.storage.session.set({ [MEDIA_TAB_ACTIVATION_KEY]: raw });
+      } catch { /* storage.session 不可用时无需清理 */ }
+    }
+
     async function handleMediaSessionMessage(msg, sender) {
       await ensureStreamingConfig();
       if (!streamingGateEnabled) return { ok: true, disabled: true };
@@ -2708,7 +2955,8 @@ function validateMessageShape(type, msg) {
           scheduleMediaSessionsSave();
         });
       }
-      return { ok: true };
+      scheduleExpiryAlarm();
+      return { ok: true, heartbeatMs: mediaHeartbeatMs() };
     }
 
     async function handleMediaHintsMessage(msg, sender) {
@@ -3067,8 +3315,10 @@ async function registerRecordListeners() {
   const f = { urls: ['<all_urls>'] };
   try {
     chrome.webRequest.onBeforeRequest.addListener(handlers.onBeforeRequest, f, ['requestBody']);
-    chrome.webRequest.onBeforeSendHeaders.addListener(handlers.onBeforeSendHeaders, f, ['requestHeaders']);
-    chrome.webRequest.onHeadersReceived.addListener(handlers.onHeadersReceived, f, ['responseHeaders']);
+    chrome.webRequest.onBeforeSendHeaders.addListener(
+      handlers.onBeforeSendHeaders, f, withExtraHeaders(['requestHeaders'], 'OnBeforeSendHeadersOptions'));
+    chrome.webRequest.onHeadersReceived.addListener(
+      handlers.onHeadersReceived, f, withExtraHeaders(['responseHeaders'], 'OnHeadersReceivedOptions'));
     chrome.webRequest.onCompleted.addListener(handlers.onCompleted, f);
     chrome.webRequest.onErrorOccurred.addListener(handlers.onErrorOccurred, f);
     recordRegistered = true;
@@ -3278,6 +3528,47 @@ async function sweepExpiredTransientRules() {
   }
 }
 
+// ============ 到期回收（2.8-H） ============
+// 周期性 sweep 每 5 分钟一次，粒度太粗：1 分钟的手动放行、2 分钟的严格档放行、最短 1 分钟的同意会话
+// 实际最多会多活约 5 分钟。这里再按“最近一个到期时间”安排一次性 alarm，到点触发同一套 sweep。
+// Chrome 对 alarm 的最小延迟约 30 秒，所以实际回收最多比到期时间晚 30 秒左右。
+const EXPIRY_ALARM_NAME = 'df-expiry';
+const EXPIRY_ALARM_MIN_DELAY_MS = 30 * 1000;
+let expiryAlarmAt = 0;
+
+function nextExpiryAt() {
+  let earliest = Infinity;
+  const take = (v) => { if (Number.isFinite(v) && v > 0 && v < earliest) earliest = v; };
+  try {
+    const ttl = effectiveMediaTtlMs();
+    for (const s of mediaSessions.values()) take(Number(s && s.lastActivityAt) + ttl + 1);
+    for (const entry of mediaRules.values()) {
+      const g = mediaGrantsCache.find(x => x && x.id === entry.grantId);
+      if (g && g.kind === 'manual') take(Number(entry.expiresAt || g.expiresAt));
+    }
+  } catch { /* 媒体引擎尚未初始化 */ }
+  for (const s of consentSessions.values()) {
+    if (!s) continue;
+    if (s.status === 'active') take(Number(s.expiresAt));
+    if (Number(s.verificationDeadline) > 0) take(Number(s.verificationDeadline));
+  }
+  return earliest;
+}
+
+function scheduleExpiryAlarm() {
+  try {
+    const at = nextExpiryAt();
+    if (!Number.isFinite(at)) return;
+    const now = Date.now();
+    const when = Math.max(at, now + EXPIRY_ALARM_MIN_DELAY_MS);
+    // 已经有一个不晚于它的 alarm 在排队就不重建（心跳会不断把到期时间往后推，重建会很频繁）；
+    // 那个 alarm 触发后会重新计算并接力。
+    if (expiryAlarmAt > now && expiryAlarmAt <= when) return;
+    expiryAlarmAt = when;
+    Promise.resolve(chrome.alarms.create(EXPIRY_ALARM_NAME, { when })).catch(() => {});
+  } catch { /* ignore */ }
+}
+
 async function ensureSweepAlarm() {
   try {
     const existing = await chrome.alarms.get(SWEEP_ALARM_NAME);
@@ -3429,6 +3720,14 @@ async function convertSingleLine(converter, cid, line) {
   }
   if (!rules.length) {
     return { ok: false, reason: 'no_dnr_rule', errors: [], limitations };
+  }
+  // 例外规则（@@）会转成优先级很高的 allow / allowAllRequests，压过 CORE 的拦截规则（priority 1）：
+  // 一条 @@ 就能让匹配的第三方请求绕过防火墙，allowAllRequests 更是整页放行。自定义规则只接受拦截类。
+  if (rules.some(r => r && r.action && (r.action.type === 'allow' || r.action.type === 'allowAllRequests'))) {
+    return {
+      ok: false, reason: 'exception_rule_not_allowed',
+      errors: ['例外规则（@@）会压过防火墙的拦截规则，自定义规则里不接受'], limitations,
+    };
   }
   return { ok: true, rules, limitations };
 }
@@ -3824,8 +4123,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           : { ok: false, error: 'bad_message', reason: shape });
         return;
       }
+      // 2.8-H：特权消息只接受扩展页；内容脚本只能发 CONTENT_SCRIPT_MESSAGE_TYPES 里的类型。
+      if (!isExtensionPageSender(sender) && !CONTENT_SCRIPT_MESSAGE_TYPES.has(msg.type)) {
+        auditForbiddenSender(msg.type, sender);
+        sendResponse({ ok: false, error: 'forbidden_sender' });
+        return;
+      }
       // 需要标签页上下文的操作：缺 sender.tab 一律拒绝，避免用消息内容伪造归属。
-      if ((msg.type === 'picker-add' || msg.type === 'media-session' || msg.type === 'media-hints') &&
+      if ((msg.type === 'picker-add' || msg.type === 'media-session' || msg.type === 'media-hints' ||
+           msg.type === 'media-tab-interaction' || msg.type === 'media-tab-activated') &&
           !(sender.tab && Number.isInteger(sender.tab.id) && sender.tab.id >= 0)) {
         sendResponse({ ok: false, error: 'no_tab' });
         return;
@@ -3852,6 +4158,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       } else if (msg.type === 'picker-toggle') {
         await togglePickerRecord(msg.id, !!msg.active);
         sendResponse({ ok: true });
+      } else if (msg.type === 'picker-config') {
+        // 内容脚本不能直接读 storage，拾取面板要用的“高级模式”开关由后台代读。
+        const cfg = await chrome.storage.local.get({ advancedMode: false });
+        sendResponse({ ok: true, advancedMode: cfg.advancedMode === true });
       } else if (msg.type === 'picker-list') {
         const rules = await getPickerRules();
         sendResponse({ rules });
@@ -3998,6 +4308,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(await handleMediaSessionMessage(msg, sender));
       } else if (msg.type === 'media-hints') {
         sendResponse(await handleMediaHintsMessage(msg, sender));
+      } else if (msg.type === 'media-tab-interaction') {
+        sendResponse(await handleMediaTabInteractionMessage(msg, sender));
+      } else if (msg.type === 'media-tab-activated') {
+        sendResponse(await handleMediaTabActivatedMessage(msg, sender));
       } else if (msg.type === 'media-grants-list') {
         await ensureMediaStateLoaded();
         const grants = await getMediaGrantsView();
@@ -4084,7 +4398,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // ============ Port：批量导入进度推送 ============
 chrome.runtime.onConnect.addListener((port) => {
   // 端口同样先校验来源（纵深防御），再按名字筛；端口不存在 sender 视为非法。
-  if (!port.sender || port.sender.id !== chrome.runtime.id) {
+  if (!port.sender || port.sender.id !== chrome.runtime.id || !isExtensionPageSender(port.sender)) {
+    // 批量导入只允许设置页发起；内容脚本的 sender.id 虽然也是本扩展，但不能走这条通道。
     try { port.disconnect(); } catch { /* ignore */ }
     return;
   }
@@ -4235,16 +4550,24 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // 后台自己的写入不算用户操作：按期望值配对后跳过审计，其它逻辑照旧。
   const externalKeys = new Set();
   for (const key of Object.keys(changes)) {
-    if (internalWrites.has(key) && internalWrites.get(key) === stableValue(changes[key].newValue)) {
-      internalWrites.delete(key);
-      continue;
-    }
+    const marks = internalWrites.get(key);
+    if (marks && marks.has(stableValue(changes[key].newValue))) continue;   // 自己的写入
     externalKeys.add(key);
   }
 
-  if (changes.mode || changes.whitelist) applyMode();
+  if (changes.mode || changes.whitelist) applyMode().catch(e => console.error('[Domain Firewall] applyMode 失败', e));
   if (changes.budgetConfig) {
-    resetBudgetLedger()
+    const budgetProblems = typeof budgetConfigProblems === 'function'
+      ? budgetConfigProblems(changes.budgetConfig.newValue) : [];
+    if (budgetProblems.length) {
+      auditEvent({
+        category: 'maintenance', action: 'budget_config_invalid', result: 'failed',
+        reason: budgetProblems.join(',').slice(0, 120),
+      });
+    }
+    // 账本的所有写入都必须在 dnrQueue 内：否则进行中的准入会提交到被丢弃的旧账本。
+    // resetBudgetLedger 内部不再进队列，放进来不会死锁。
+    dnrQueue(() => resetBudgetLedger())
       .then(() => scheduleRulesUpdate())
       .catch(e => console.error('[Domain Firewall] 重建预算账本失败', e));
   }
@@ -4275,7 +4598,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes[MEDIA_GRANT_TTL_KEY]) {
     mediaTtlOverrideMs = clampMediaTtlOverride(changes[MEDIA_GRANT_TTL_KEY].newValue);
   }
-  if (changes[MEDIA_GRANTS_KEY]) {
+  if (changes[MEDIA_GRANTS_KEY] && externalKeys.has(MEDIA_GRANTS_KEY)) {
+    // 只有外部写入才替换缓存；自己的写入已经在内存里，用事件里的旧快照覆盖会丢掉后续修改。
     const nv = changes[MEDIA_GRANTS_KEY].newValue;
     mediaGrantsCache = Array.isArray(nv) ? nv : [];
   }
@@ -4303,7 +4627,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes[PRIVACY_FINDINGS_KEY] && externalKeys.has(PRIVACY_FINDINGS_KEY)) {
     const nv = changes[PRIVACY_FINDINGS_KEY].newValue;
-    privacyFindings = (Array.isArray(nv) ? nv : []).filter(isValidPrivacyFinding).slice(-PRIVACY_MAX_FINDINGS);
+    privacyFindings = trimPrivacyFindings(nv);
     privacyFindingsReady = Promise.resolve(privacyFindings);
   }
 
@@ -4413,6 +4737,7 @@ chrome.webRequest.onErrorOccurred.addListener((details) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   // 同步先移除内存会话，再异步撤销规则（撤销走队列外，且不在 dnrQueue 内）。
   mediaSessions.delete(tabId);
+  clearMediaTabActivation(tabId).catch(() => {});
   clearMediaOffer(tabId);
   scheduleMediaSessionsSave();
   mediaGrantQueue(async () => {
@@ -4422,21 +4747,29 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== SWEEP_ALARM_NAME) return;
-  sweepExpiredTransientRules().catch(e => console.error('[Domain Firewall] sweep 失败', e));
-  sweepExpiredMediaGrants().catch(e => console.error('[Domain Firewall] 媒体 sweep 失败', e));
-  sweepConsentSessions().catch(e => console.error('[Domain Firewall] 同意会话 sweep 失败', e));
+  if (alarm.name === CORE_RETRY_ALARM) {
+    // 在队列外触发：scheduleRulesUpdate 自己会进 dnrQueue。
+    scheduleRulesUpdate().catch(e => console.error('[Domain Firewall] 重试写入防火墙规则失败', e));
+    return;
+  }
+  if (alarm.name === EXPIRY_ALARM_NAME) expiryAlarmAt = 0;
+  else if (alarm.name !== SWEEP_ALARM_NAME) return;
+  Promise.allSettled([
+    sweepExpiredTransientRules().catch(e => console.error('[Domain Firewall] sweep 失败', e)),
+    sweepExpiredMediaGrants().catch(e => console.error('[Domain Firewall] 媒体 sweep 失败', e)),
+    sweepConsentSessions().catch(e => console.error('[Domain Firewall] 同意会话 sweep 失败', e)),
+  ]).then(() => scheduleExpiryAlarm());   // 还有没到期的，就按最近的一个再排一次
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureSweepAlarm();
-  applyMode();
+  applyMode().catch(e => console.error('[Domain Firewall] applyMode 失败', e));
   validateStoredState().catch(e => console.error('[Domain Firewall] 安装后存储校验失败', e));
   reconcileRulesAndState('installed').catch(e => console.error('[Domain Firewall] 安装后对账失败', e));
 });
 chrome.runtime.onStartup.addListener(() => {
   ensureSweepAlarm();
-  applyMode();
+  applyMode().catch(e => console.error('[Domain Firewall] applyMode 失败', e));
   validateStoredState().catch(e => console.error('[Domain Firewall] 启动后存储校验失败', e));
 });
 

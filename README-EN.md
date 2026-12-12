@@ -6,7 +6,7 @@
 
 📖 English | [简体中文](README.md)
 
-**Version: `2.8` (reorganized release)** · Firefox package awaits AMO review
+**Version: `2.8.1` (local release candidate)** · Chrome / Edge / Opera packages built; Firefox awaits AMO signing
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-green.svg)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
@@ -51,9 +51,9 @@ npm run dist:chrome
 npm test
 ```
 
-- Install: download the browser package, extract it, and load the `extension/` folder from the extension manager; Firefox 2.8 needs AMO signing.
+- Install: download the browser package, extract it, and load the `extension/` folder from the extension manager; Firefox 2.8.1 needs AMO signing.
 - Current release: [Releases · v2.8](https://github.com/m0hv1217/domain-firewall/releases/tag/v2.8)
-- Firefox 2.8 upload package: `release/store/domain-firewall-2.8-firefox.zip` (pending AMO)
+- Firefox 2.8.1: the manifest is updated, but distribution still waits for AMO signing; this 2.8.1 release does not include an unsigned Firefox package.
 
 See [Usage & installation](docs/使用与安装.md) for full steps.
 
@@ -64,8 +64,11 @@ See [Usage & installation](docs/使用与安装.md) for full steps.
 - CMP compatibility is limited; specific test targets and per-site results are not published. Some cross-origin iframes are unsupported, some synthetic clicks are not accepted, and some implementations are intermittent.
 - Consent `confirmed` only means the CMP banner disappeared; it is not the CMP's internal consent state.
 - Privacy Intelligence's GVL vendor map is empty, so findings are only “suspected”.
-- Firefox 2.8 awaits AMO review; unsigned `.xpi` is not distributed.
+- Firefox 2.8.1 awaits AMO review/signing; unsigned `.xpi` is not distributed.
 - Quarantine blocks all third-party requests in the tab, without whitelist/media exemptions; earlier requests cannot be recalled.
+- Temporary media grants apply per initiator site and target domain, not per tab: other tabs of the same site are also allowed while a grant lasts. Expiry is enforced by the background worker, up to about 30 seconds late.
+- Muted autoplay media before any user interaction, and very small or invisible `<video>` elements, do not trigger a media grant . A trusted click elsewhere in the tab may vouch for muted `<video>`, but a muted `<audio>` requires a trusted click inside its own frame or must be unmuted.
+- With an ad ruleset enabled, exception rules (@@) in the ruleset have higher priority than the firewall's block rule and may let matching third-party requests through; custom-rule import rejects exception rules.
 
 Full limitations: [Usage & installation](docs/使用与安装.md) and [Release & acceptance](docs/发布与验收.md).
 
@@ -75,7 +78,7 @@ Full limitations: [Usage & installation](docs/使用与安装.md) and [Release &
 
 This extension does not collect, upload, sell, or share personal data. There is no telemetry, analytics, remote configuration, or remote code. Request metadata, audit records, privacy findings, and consent policies stay in local browser storage and can be cleared or exported by the user.
 
-Record mode reads host names, resource types, and whether Cookie/Authorization headers are present for local display only; it does not upload data and does not store full URLs, request bodies, or credentials. `<all_urls>` is used for reverse-allowlist decisions, `webRequest` for read-only observation, `tabs` for the current tab, `storage`/`unlimitedStorage` for settings and logs, and `alarms` for temporary-rule expiry. The Firefox package does not fetch rules or code from the network.
+Record mode keeps, on this device only, each request's URL (values of sensitive query parameters such as token, code and key are masked), method, resource type, status code, and request/response headers (values of Cookie, Authorization and similar headers are masked). Request bodies are not saved by default. Masking matches field names on a best-effort basis and may miss custom field names. The data is used only for local display and auditing, is never uploaded, and can be cleared or exported at any time. `<all_urls>` is used for reverse-allowlist decisions, `webRequest` for read-only observation, `tabs` for the current tab, `storage`/`unlimitedStorage` for settings and logs, and `alarms` for temporary-rule expiry. The Firefox package does not fetch rules or code from the network.
 
 ---
 

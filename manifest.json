@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Domain Firewall",
-  "version": "2.8",
+  "version": "2.8.1",
   "description": "仅允许页面自身站点（含子域名）及白名单通信；支持记录模式、元素拾取、规则预算管理、广告规则集与自定义规则批量导入。",
   "permissions": ["declarativeNetRequest", "tabs", "storage", "webRequest", "unlimitedStorage", "alarms"],
   "host_permissions": ["<all_urls>"],

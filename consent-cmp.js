@@ -50,6 +50,21 @@
     return String(text == null ? '' : text).replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
+  // ASCII 短语按“整词”匹配（前后不能紧挨着字母）：避免 "deny" 命中更长的无关词。
+  // 含 CJK / 带重音字母的短语仍用子串匹配（\b 对它们不适用）。
+  function containsPhrase(s, phrase) {
+    if (!/^[a-z0-9 '\-]+$/.test(phrase)) return s.includes(phrase);
+    let from = 0;
+    for (;;) {
+      const i = s.indexOf(phrase, from);
+      if (i < 0) return false;
+      const before = i === 0 ? '' : s[i - 1];
+      const after = s[i + phrase.length] || '';
+      if (!/[a-z]/.test(before) && !/[a-z]/.test(after)) return true;
+      from = i + 1;
+    }
+  }
+
   function classifyText(text) {
     const s = normalize(text);
     if (!s) return null;
@@ -59,7 +74,7 @@
       .replace(/不同意/g, '')
       .replace(/不接受/g, '');
     if (NEGATIVE_OVERRIDES.some((r) => s.includes(r))) return 'reject';
-    const hasReject = REJECT_TEXTS.some((r) => s.includes(r));
+    const hasReject = REJECT_TEXTS.some((r) => containsPhrase(s, r));
     const hasAccept = ACCEPT_TEXTS.some((a) => forAccept.includes(a));
     // 同一段文字同时出现接受/拒绝时不动，宁可漏点也不误点。
     if (hasReject && hasAccept) return null;
@@ -89,6 +104,6 @@
 
   return {
     CMP_SELECTORS, REJECT_TEXTS, ACCEPT_TEXTS, PREFERENCES_TEXTS,
-    normalize, classifyText, pickReject, hasAcceptHint, isPreferencesText,
+    normalize, classifyText, pickReject, hasAcceptHint, isPreferencesText, containsPhrase,
   };
 });
